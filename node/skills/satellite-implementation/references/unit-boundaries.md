@@ -33,8 +33,14 @@ decision back instead of widening the change.
 
 ## What "checked" means here
 
-Run the compile, type, or lint check for what you touched and report its real result,
-including a failure you then fixed. Full verification belongs to `validate`; a
-partial check is not verification, and a green check is not acceptance. Environment
-or permission blocks are reported as blocks — not solved with a more expensive model
-and not a reason to call the unit done.
+Run the check the touched area needs and report its real result, including a failure
+you then fixed: a format or reference check for documentation, an existing targeted
+entry point where one applies, and compile, type, or lint for executable code. The
+check face follows the risk the unit actually carries, not one fixed test for every
+asset; a documentation or static-resource unit with no compile applicability states
+that instead of forcing a build. When the unit qualifies for the
+[base-flow short path](../../satellite-base-flow/SKILL.md), that one check concludes
+it, and agreed review and approval obligations still apply. Full verification
+belongs to `validate`; a partial check is not verification, and a green check is
+not acceptance. Environment or permission blocks are reported as blocks — not
+solved with a more expensive model and not a reason to call the unit done.

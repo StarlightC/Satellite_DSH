@@ -56,6 +56,12 @@ the task already has.
 Difficulty selects necessary obligations, not a mandatory tour of every node. With
 sufficient current context, simple version/wording/value edits can use implement +
 targeted checks; dependency and script changes require their actual impact checks.
+A local low-risk asset or documentation change with no dependency, script, public
+contract, executable content, or loading-behaviour change follows the same short
+path as [rule 3 of the base flow](../SKILL.md): `solution` only for a real technical
+disagreement, and one implementation check concludes the unit. Executable SVG,
+resource loading, or cross-platform resources is not exempt; assess the surface it
+actually affects.
 Do not mechanically repeat context, solution, review or full validation. Do retain
 any agreed necessary review, forced slots and approval: duplicate execution and an
 outstanding obligation are different things. Check tool/service/route/permission
