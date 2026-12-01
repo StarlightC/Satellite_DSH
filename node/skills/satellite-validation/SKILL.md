@@ -32,8 +32,13 @@ reshape production code for a check or a fake, and do not treat test count or li
 count as a quota. Probe a suspicion's reachability and actual impact before adding
 work; unknown stays unknown. After a fix, run only the affected set and reuse
 unchanged evidence; the final round is one necessary run, not a full suite per
-review. Stop at the stated stop condition. Necessary safety checks stay, and a light
-documentation edit needs no strongly coupled string test.
+review. When implementation already supplied valid evidence for the same input and
+coverage, fill the uncovered gap instead of rerunning it. A documentation or
+static-resource change with no compile applicability gets its format or reference
+check, or an existing targeted entry, not a forced compile or full suite; executable
+SVG, loading behaviour, cross-platform resources, or visual requirements are checked
+at the surface they affect. Stop at the stated stop condition. Necessary safety
+checks stay, and a light documentation edit needs no strongly coupled string test.
 
 ## Run and return
 

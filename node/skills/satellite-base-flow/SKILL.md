@@ -91,10 +91,18 @@ relevant risk and normal-workflow evidence, not a copy of the reference.
 3. Select the nodes and checks the task actually needs. A simple version, wording,
    or value change with sufficient context can use implementation plus targeted
    checks, without mechanical context → solution → review → full validation. A
-   dependency or script change is not a pure version edit. Agreed necessary review,
-   mandatory slots, and host approval remain obligations: avoiding duplicate
-   execution does not remove them. One unit at a time; inspect the real diff and
-   retain required review/verification. Missing evidence is not a pass.
+   local low-risk asset or documentation change with no dependency, script, public
+   contract, executable content, or loading-behaviour change uses the same short
+   path: reuse sufficient context, run `solution` only on a real technical
+   disagreement, and let one necessary implementation check end the unit instead of
+   adding review, validate, or signoff to complete the sequence. A dependency or
+   script change is not a pure version edit, and executable SVG, cross-platform
+   resources, loading behaviour, or visual requirements escalate by their actual
+   affected surface instead of a blanket asset exemption. Agreed necessary review
+   or verification, mandatory slots, and host approval remain obligations:
+   avoiding duplicate execution does not remove them. One unit at a time; inspect
+   the real diff and retain required review/verification. Missing evidence is not
+   a pass.
 4. Keep failed evidence. Do not restart a rejected approach under a new name.
 5. A finished agent run is a runtime fact, not business acceptance. Say what is
    verified, what is not, and where the limit comes from.

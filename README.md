@@ -219,13 +219,15 @@ routes:
     "adbPath": "/abs/path/to/adb",
     "emulatorPath": "/abs/path/to/emulator",
     "avdmanagerPath": "/abs/path/to/avdmanager",
-    "javaHome": "/abs/path/to/jdk"
+    "javaHome": "/abs/path/to/jdk",
+    "serverEndpoint": "tcp:127.0.0.1:5037"
   }
 }
 ```
 
 - `androidCli` 用于动态发现构建信息；`privacy` 仅在已核实关闭相关遥测时设为 `verified-disabled`，明确同意时可设为 `explicit-user-opt-in`。未选择时不执行动态发现。
 - `adbPath` 用于设备操作；`emulatorPath` 用于模拟器操作；`avdmanagerPath` 仅创建、删除 AVD 时需要；`javaHome` 用于 Gradle。
+- `serverEndpoint` 可选，对应 `adb -L <endpoint>`：设备探测、截图、旅程/采集及其设备清理使用同一个 adb server；不配置时使用 adb 自己的默认 server。
 - 工具不会自动寻找 SDK/JDK、安装依赖或下载镜像。缺少某项配置时，对应操作会报告不可用。
 - 设置保存后无需重启。执行工具在组件启用后可见，但只有满足配置与权限要求时才能执行。
 - 动态执行（发现构建、构建、设备、模拟器、旅程、采集）与项目技能脚本当前只支持 **Apple (macOS)** 宿主执行环境；Linux、Windows 与无法判定的宿主会明确报告 unsupported，不会回落或猜测。
@@ -238,12 +240,13 @@ routes:
 | --- | --- |
 | `satellite_android_project` | 检查项目、发现构建信息 |
 | `satellite_android_build` | 执行指定构建 |
-| `satellite_android_device` | 发现设备、安装和启动应用、检查前台状态 |
+| `satellite_android_device` | 发现/选择设备、截图、安装和启动应用、检查前台状态 |
 | `satellite_android_emulator` | 管理模拟器 |
 | `satellite_android_journey` | 执行有界操作与断言 |
 | `satellite_android_capture` | 采集日志、内存、录屏或性能数据 |
 
-设备操作应先发现目标并取得观测 id；安装、启动、旅程和采集会使用该 id 复核设备，不接受仅凭 serial 执行。
+设备操作应先发现目标并取得观测 id；安装、启动、旅程和采集会使用该 id 复核设备，不接受仅凭 serial 执行。`discover` 可以省略 serial：逐台探测在线设备的完整身份后，按“本会话已选目标 → 唯一完整 physical → 无 physical 时唯一完整 emulator”选择；多个同类完整候选返回 `TARGET_AMBIGUOUS` 与候选；没有完整候选时报告真实原因（身份不完整、getprop 命令失败或输出截断），不会把截断/执行失败当成零设备，也不会退回第一台设备。该记忆按调用方会话与 adb endpoint 隔离，只缓存身份，不缓存批准，并在每次动作前重新探测；缓存若不再有完整身份会被清除并重新选择。
+`screenshot` 动作可以省略 observation：没有观测时先请求一次宿主批准，这次批准覆盖“发现/选择目标 + 截图”，批准之后才运行任何 adb；拒绝、批准策略为 never 或批准不可用时零 adb。显式 serial 的批准文案只描述该目标，不描述自动选择。带 observation 时先检查所有权与有效期，显式观测无效即失败，不会悄悄回退到自动选择。截图只做 `screencap` → `pull` → 工作区核对，不安装、不启动应用；`output` 必须是不存在的工作区相对路径，设备副本在 finally 清理，清理失败不会被报告成成功。批准后仍用 `prepareObservedTarget` 重新探测目标。
 工具复用 Harness 的批准机制，遇到拒绝或权限不足时不会绕过。
 
 模拟器 `start`：普通（非委派）调用保持原实现直接启动；只有经委派审批门的调用才对保留进程做原生 confine（full enforcement，否则拒绝），并保留 argv 绑定与 owned 清理。是否 confine 由受信运行时的调用信息决定，不是模型可传参数。真实受限沙箱可能不允许外部 AVD/SDK 目录写入而导致委派启动失败；父会话批准不等于扩大 child 沙箱权限。这里承诺的是授权路由可用，而不是任意外部设备资源在任何沙箱下都可用。

@@ -124,9 +124,14 @@ they do not justify a higher tier.
 
 ## After editing
 
-Run the necessary compile, type, or lint check for the area you touched, and report
-its real result. Full verification belongs to `validate`; do not present a partial
-check as verification.
+Run the check the area you touched actually needs — a format or reference check for
+documentation, an existing targeted entry point where the unit has one, or compile,
+type, or lint for executable code — and report its real result. A unit with no
+compile applicability, such as a plain document or a static resource with no load
+behaviour, says so instead of forcing a build. When the unit qualifies for the
+[base-flow short path](../satellite-base-flow/SKILL.md), this one check concludes
+it; agreed review and approval obligations still apply. Full verification belongs
+to `validate`; do not present a partial check as verification.
 
 Keep failed evidence: if a check failed and you fixed it, say both.
 

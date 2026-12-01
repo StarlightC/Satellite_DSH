@@ -9,6 +9,10 @@ nodes include optional `version-control`, selected only by explicit user request
 sufficient context and select only necessary work: a simple version/wording/value
 edit can use implement + targeted checks, without mechanical context → solution →
 review → full validate. Dependency or script changes are not pure version edits.
+A local low-risk asset or documentation change with no dependency, script, public
+contract, executable content, or loading-behaviour change uses the same short path
+([rule 3 of the base flow](../SKILL.md)); executable SVG, resource loading, and
+cross-platform resources stay outside it and follow their actual affected surface.
 Agreed necessary review, mandatory slots and approval cannot be skipped; avoiding
 repeat execution is not removing an obligation. An executor completes its assigned
 node and stops; it never re-orders this flow or calls a node on its own.
