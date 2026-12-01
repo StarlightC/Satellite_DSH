@@ -21,7 +21,7 @@ function normalize(cwd, path) {
   return `${cwd}/${path}`
 }
 
-function harness({ respond, files = {}, dirs = [ROOT, `${ROOT}/out`], mode = 'workspace-write', adbPath = '/usr/bin/adb', operationTimeoutMs = 120_000, settleMs, writeTampers = false } = {}) {
+function harness({ respond, files = {}, dirs = [ROOT, `${ROOT}/out`], mode = 'workspace-write', adbPath = '/usr/bin/adb', serverEndpoint, operationTimeoutMs = 120_000, settleMs, writeTampers = false } = {}) {
   const calls = { spawn: [], reads: [], writes: [], terminated: 0, waited: 0 }
   const table = new Map(Object.entries(files).map(([path, value]) => [path, Buffer.from(value)]))
   const directories = new Set(dirs)
@@ -105,6 +105,7 @@ function harness({ respond, files = {}, dirs = [ROOT, `${ROOT}/out`], mode = 'wo
     binding: { root: ROOT, mode, workspaceRoot: ROOT, sessionId: 's1' },
     exec,
     adbPath,
+    ...(serverEndpoint !== undefined ? { serverEndpoint } : {}),
     operationTimeoutMs,
     outputMaxBytes: 1024 * 1024,
     ...(settleMs !== undefined ? { settleMs } : {}),
@@ -403,4 +404,15 @@ test('host adb absolute-path validation accepts drive and UNC syntax, not relati
   assert.equal(value.status, 'blocked')
   assert.match(value.error.message, /absolute path/)
   assert.equal(h.calls.spawn.length, 0)
+})
+
+test('配置 serverEndpoint 时采集、拉取与清理使用同一 adb endpoint', async () => {
+  const endpoint = 'tcp:127.0.0.1:5039'
+  const h = harness({ serverEndpoint: endpoint })
+  const value = await runCapture(h.deps, request({ action: 'record', durationSeconds: 1, output: 'out/review.mp4' }), Date.now())
+  assert.equal(value.status, 'succeeded', JSON.stringify(value))
+  assert.ok(h.calls.spawn.length >= 3)
+  for (const entry of h.calls.spawn) {
+    assert.deepEqual(entry.argv.slice(0, 3), ['/usr/bin/adb', '-L', endpoint])
+  }
 })

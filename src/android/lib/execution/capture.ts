@@ -66,6 +66,8 @@ export interface CaptureDeps {
   readonly exec: ScopedExecution
   /** 已解析的绝对 adb 路径。 */
   readonly adbPath: string
+  /** 已配置的 adb server endpoint；缺省时使用 adb 自己的默认 server。 */
+  readonly serverEndpoint?: string
   readonly operationTimeoutMs: number
   readonly outputMaxBytes: number
   /**
@@ -203,9 +205,12 @@ function frozen(status: OperationOutcome['status'], extra: {
 }
 
 /** 同 journey：可执行文件由 `runBounded` 前置，这里只给 adb 之后的参数。 */
-// 目标用 -s <serial>（与设备/模拟器工具一致）。transport/属性在动作前已复核，
-// 这里不再退回默认设备，也不用 transport_id——它随连接变化，不是稳定身份。
-const adb = (_deps: CaptureDeps, serial: string, args: readonly string[]): string[] => ['-s', serial, ...args]
+// 目标用 -s <serial>（与设备/模拟器工具一致），并优先绑定配置的 server endpoint：
+// 采集、拉取与清理必须落在同一个 adb world。
+const adb = (deps: CaptureDeps, serial: string, args: readonly string[]): string[] => [
+  ...(deps.serverEndpoint !== undefined ? ['-L', deps.serverEndpoint] : []),
+  '-s', serial, ...args,
+]
 
 /**
  * 录屏产物放共享临时目录；perfetto 产物必须落在 `/data/misc/perfetto-traces`：

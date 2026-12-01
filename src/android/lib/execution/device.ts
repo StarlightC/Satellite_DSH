@@ -15,7 +15,7 @@ import type {
 } from './contracts.js'
 import {
   ArgumentError, blocked, cancelled, effectUnknown, failed, outcome, policyKey, rejectUnknownKeys, requireEnum,
-  requireInteger, requireText, resolvePolicy,
+  requireInteger, requireRelativePath, requireText, resolvePolicy,
 } from './contracts.js'
 import type { SandboxMode } from './contracts.js'
 import { runBounded, terminateBounded } from './process.js'
@@ -50,16 +50,26 @@ export interface DeviceObservation {
 
 export type IdentityCheck = { readonly ok: true } | { readonly ok: false; readonly reason: string }
 
+/** `adb devices -l` 的一行；只保留真实解析到的字段。 */
+export interface AdbDeviceEntry {
+  readonly serial: string
+  readonly state: string
+  readonly transportId?: string
+  readonly product?: string
+  readonly model?: string
+  readonly device?: string
+}
+
+/** 设备类别：与原版一致，`emulator-*` 是模拟器，其余（USB/TCP）按物理设备处理。 */
+export type DeviceKind = 'physical' | 'emulator'
+
+export function deviceKind(serial: string): DeviceKind {
+  return serial.startsWith('emulator-') ? 'emulator' : 'physical'
+}
+
 /** `adb devices -l` 的解析：只认真正有意义的行，其他如实忽略。 */
-export function parseAdbDevicesL(text: string): readonly {
-  serial: string
-  state: string
-  transportId?: string
-  product?: string
-  model?: string
-  device?: string
-}[] {
-  const devices: { serial: string; state: string; transportId?: string; product?: string; model?: string; device?: string }[] = []
+export function parseAdbDevicesL(text: string): readonly AdbDeviceEntry[] {
+  const devices: AdbDeviceEntry[] = []
   for (const raw of text.replaceAll('\r\n', '\n').split('\n')) {
     const line = raw.trim()
     if (line.length === 0) continue
@@ -93,6 +103,76 @@ export function parseGetprop(text: string): Readonly<Record<string, string>> {
     props[match[1] as string] = match[2] as string
   }
   return props
+}
+
+/** 在线但本次探测没能得到完整身份的条目；原因与命令失败/输出截断分开保留。 */
+export interface DeviceUnavailable {
+  readonly serial: string
+  readonly kind: DeviceKind
+  readonly state: string
+  readonly reason: string
+}
+
+/** 一次枚举的可审计状态：所有附着的设备 + 本次确认的候选 + 不可用原因。 */
+export interface DeviceEnumeration {
+  readonly attached: readonly {
+    readonly serial: string
+    readonly state: string
+    readonly kind: DeviceKind
+  }[]
+  /** 只含本次探测确认有完整身份的在线设备；未探测的在线条目只出现在 attached。 */
+  readonly eligible: {
+    readonly physical: readonly string[]
+    readonly emulator: readonly string[]
+  }
+  readonly unavailable: readonly DeviceUnavailable[]
+}
+
+function entryTransport(entry: AdbDeviceEntry): string {
+  return entry.transportId ?? entry.serial
+}
+
+function entryKey(entry: AdbDeviceEntry): string {
+  return `${entry.serial}\u0000${entryTransport(entry)}`
+}
+
+type DeviceProbe =
+  | { readonly ok: true; readonly identity: DeviceIdentity }
+  | { readonly ok: false; readonly outcome: OperationOutcome; readonly reason: string; readonly fatal: boolean }
+
+/**
+ * 按**本次探测结果**区分候选：只有完整身份算 eligible；在线但探测失败/身份
+ * 不完整的条目进入 unavailable 并保留原因，而不是按 `adb devices -l` 的在线
+ * 计数。未提供 probes 时只回退到"在线"视图（不用于自动选择）。
+ */
+export function enumerateDevices(
+  entries: readonly AdbDeviceEntry[],
+  probes?: ReadonlyMap<string, DeviceProbe>,
+): DeviceEnumeration {
+  const attached = entries.map((entry) => ({
+    serial: entry.serial,
+    state: entry.state,
+    kind: deviceKind(entry.serial),
+  }))
+  const physical: string[] = []
+  const emulator: string[] = []
+  const unavailable: DeviceUnavailable[] = []
+  for (const entry of entries) {
+    if (entry.state !== 'device') continue
+    const kind = deviceKind(entry.serial)
+    const probe = probes?.get(entryKey(entry))
+    if (probes === undefined) {
+      (kind === 'physical' ? physical : emulator).push(entry.serial)
+      continue
+    }
+    if (probe === undefined) continue
+    if (probe.ok) {
+      (kind === 'physical' ? physical : emulator).push(entry.serial)
+    } else {
+      unavailable.push({ serial: entry.serial, kind, state: entry.state, reason: probe.reason })
+    }
+  }
+  return { attached, eligible: { physical, emulator }, unavailable }
 }
 
 /** 身份摘要：固定字段顺序，含 server endpoint 与 transport，避免"serial 相同即同一台"。 */
@@ -151,6 +231,44 @@ export function createDeviceLock() {
 
 export function lockKey(identity: DeviceIdentity): string {
   return [identity.world, identity.adbPath, identity.serverEndpoint, identity.serial].join('|')
+}
+
+/**
+ * 会话目标记忆：与原版一致，只按调用方会话 + adb world 记住一个目标。
+ * 记忆里缓存的是**身份**，不是批准；每次解析仍重新探测并在动作前复核。
+ * 不提供跨进程/跨 Host 共享，也不设全局默认设备。
+ */
+export function createDeviceTargetMemory() {
+  const selected = new Map<string, DeviceIdentity>()
+  return {
+    remember(key: string, identity: DeviceIdentity): void {
+      selected.set(key, identity)
+    },
+    recall(key: string): DeviceIdentity | undefined {
+      return selected.get(key)
+    },
+    forget(key: string): void {
+      selected.delete(key)
+    },
+    size(): number {
+      return selected.size
+    },
+  }
+}
+
+/** 会话目标记忆的键：调用方 owner + session + adb world（world/adbPath/serverEndpoint）。 */
+export function targetSelectionKey(
+  exec: ScopedExecution,
+  world: { readonly adbPath: string; readonly serverEndpoint?: string },
+): string {
+  const session = exec.agent?.session as { readonly header?: { readonly id?: string } } | undefined
+  return JSON.stringify([
+    exec.agent?.id ?? 'unknown',
+    session?.header?.id ?? 'unknown',
+    'host-shared-v1',
+    world.adbPath,
+    world.serverEndpoint ?? 'default',
+  ])
 }
 
 /** 观测表：与构建观测同一套语义（不透明 id、按调用方隔离、会过期）。 */
@@ -321,34 +439,58 @@ export function identityFromProbe(params: {
   })
 }
 
-/**
- * 观测一台明确指定的设备。
- * `serial` 必须由调用方给出：本函数不会替调用方挑第一台设备。
- */
-export async function observeDevice(
+/** 目标选择失败时额外带上枚举状态/候选，供调用方区分“零设备”和“多候选”。 */
+export type DeviceSelectionFailure = OperationOutcome & {
+  readonly enumeration?: DeviceEnumeration
+  readonly candidates?: readonly string[]
+}
+
+export type DeviceSelectionSource =
+  | 'explicit-serial'
+  | 'session'
+  | 'physical-priority'
+  | 'single-emulator-priority'
+
+export interface DeviceTargetSelection {
+  readonly identity: DeviceIdentity
+  readonly source: DeviceSelectionSource
+  readonly enumeration: DeviceEnumeration
+}
+
+function adbStderrTail(stderr: string): string {
+  const tail = stderr.trim().slice(-512)
+  return tail.length > 0 ? `: ${tail}` : ''
+}
+
+/** adb 调用本身失败（非零退出）不能被当成“没有设备”。 */
+function adbNonZero(action: string, run: { readonly exitCode: number | null; readonly stderr: string }, what: string): OperationOutcome | undefined {
+  if (run.exitCode === 0) return undefined
+  return blocked(action, 'CAPABILITY_UNAVAILABLE', `${what} exited with ${run.exitCode}${adbStderrTail(run.stderr)}`)
+}
+
+/** 探测一个已在 `adb devices -l` 里确认在线的条目；不替调用方挑设备。 */
+async function probeDeviceEntry(
   deps: DeviceDeps,
-  serial: string,
+  entry: AdbDeviceEntry,
   generation: string,
-): Promise<{ ok: true; identity: DeviceIdentity } | { ok: false; outcome: OperationOutcome }> {
-  const list = await adbRun(deps, ['devices', '-l'], 'device.discover')
-  if (!list.ok) return { ok: false, outcome: list.outcome }
-  const devices = parseAdbDevicesL(list.text)
-  if (devices.length === 0) {
-    return { ok: false, outcome: blocked('device.discover', 'TARGET_REQUIRED', 'no devices are attached to this adb server') }
-  }
-  const matches = devices.filter((entry) => entry.serial === serial)
-  if (matches.length === 0) {
-    return { ok: false, outcome: blocked('device.discover', 'TARGET_REQUIRED', `device is not attached: ${serial}`) }
-  }
-  if (matches.length > 1) {
-    return { ok: false, outcome: blocked('device.discover', 'TARGET_AMBIGUOUS', `adb reported ${matches.length} entries for ${serial}`) }
-  }
-  const entry = matches[0] as (typeof matches)[number]
+): Promise<DeviceProbe> {
   if (entry.state !== 'device') {
-    return { ok: false, outcome: blocked('device.discover', 'TARGET_REQUIRED', `device ${serial} is ${entry.state}`) }
+    const reason = `device ${entry.serial} is ${entry.state}`
+    return { ok: false, outcome: blocked('device.discover', 'TARGET_REQUIRED', reason), reason, fatal: true }
   }
-  const props = await adbRun(deps, ['shell', 'getprop'], 'device.discover', { serial })
-  if (!props.ok) return { ok: false, outcome: props.outcome }
+  const props = await adbRun(deps, ['shell', 'getprop'], 'device.discover', { serial: entry.serial })
+  if (!props.ok) {
+    return { ok: false, outcome: props.outcome, reason: props.outcome.error?.message ?? 'adb getprop failed', fatal: true }
+  }
+  const propsFailure = adbNonZero('device.discover', props, `"adb -s ${entry.serial} shell getprop"`)
+  if (propsFailure) {
+    return { ok: false, outcome: propsFailure, reason: propsFailure.error?.message ?? 'adb getprop failed', fatal: true }
+  }
+  // 截断可能正好切掉身份字段：这是枚举/能力问题，不是“属性不完整”或零候选。
+  if (props.truncated) {
+    const reason = `"adb -s ${entry.serial} shell getprop" output was truncated; the device identity is unverified`
+    return { ok: false, outcome: blocked('device.discover', 'CAPABILITY_UNAVAILABLE', reason), reason, fatal: true }
+  }
   const identity = identityFromProbe({
     adbPath: deps.config.adbPath,
     serverEndpoint: deps.config.serverEndpoint ?? 'default',
@@ -361,9 +503,179 @@ export async function observeDevice(
     ...(entry.model !== undefined ? { model: entry.model } : {}),
   })
   if (typeof identity === 'string') {
-    return { ok: false, outcome: blocked('device.discover', 'CAPABILITY_UNAVAILABLE', identity) }
+    // getprop 本身成功、只是缺少身份字段：这是可保留原因的普通候选不可用，
+    // 不应让选择退回“第一台设备”，也不等同于命令/能力失败。
+    return { ok: false, outcome: blocked('device.discover', 'CAPABILITY_UNAVAILABLE', identity), reason: identity, fatal: false }
   }
   return { ok: true, identity }
+}
+
+/**
+ * 观测一台明确指定的设备。
+ * `serial` 必须由调用方给出：本函数不会替调用方挑第一台设备。
+ */
+export async function observeDevice(
+  deps: DeviceDeps,
+  serial: string,
+  generation: string,
+): Promise<{ ok: true; identity: DeviceIdentity } | { ok: false; outcome: OperationOutcome }> {
+  const list = await adbRun(deps, ['devices', '-l'], 'device.discover')
+  if (!list.ok) return { ok: false, outcome: list.outcome }
+  const listFailure = adbNonZero('device.discover', list, '"adb devices -l"')
+  if (listFailure) return { ok: false, outcome: listFailure }
+  if (list.truncated) {
+    return {
+      ok: false,
+      outcome: blocked('device.discover', 'CAPABILITY_UNAVAILABLE', '"adb devices -l" output was truncated; the device enumeration is incomplete'),
+    }
+  }
+  const devices = parseAdbDevicesL(list.text)
+  if (devices.length === 0) {
+    return { ok: false, outcome: blocked('device.discover', 'TARGET_REQUIRED', 'no devices are attached to this adb server') }
+  }
+  const matches = devices.filter((entry) => entry.serial === serial)
+  if (matches.length === 0) {
+    return { ok: false, outcome: blocked('device.discover', 'TARGET_REQUIRED', `device is not attached: ${serial}`) }
+  }
+  if (matches.length > 1) {
+    return { ok: false, outcome: blocked('device.discover', 'TARGET_AMBIGUOUS', `adb reported ${matches.length} entries for ${serial}`) }
+  }
+  const probe = await probeDeviceEntry(deps, matches[0] as AdbDeviceEntry, generation)
+  if (!probe.ok) return { ok: false, outcome: probe.outcome }
+  return { ok: true, identity: probe.identity }
+}
+
+/**
+ * 解析本次要操作的目标：显式 serial 保持原语义；否则逐台探测在线设备的完整身份，
+ * 再按原版的会话目标 → 唯一完整 physical → 无 physical 时唯一完整 emulator 选择。
+ * 多个同类有效候选、零候选或身份不完整都失败关闭，绝不退回“第一台设备”。
+ */
+export async function discoverDeviceTarget(
+  deps: DeviceDeps,
+  memory: ReturnType<typeof createDeviceTargetMemory>,
+  key: string,
+  serial: string | undefined,
+  generation: string,
+): Promise<{ ok: true; selection: DeviceTargetSelection } | { ok: false; outcome: DeviceSelectionFailure }> {
+  const list = await adbRun(deps, ['devices', '-l'], 'device.discover')
+  if (!list.ok) return { ok: false, outcome: list.outcome }
+  const listFailure = adbNonZero('device.discover', list, '"adb devices -l"')
+  if (listFailure) return { ok: false, outcome: listFailure }
+  // 不完整的清单不能用来证明“唯一设备”，也不能把缺失的条目当成零候选。
+  if (list.truncated) {
+    return {
+      ok: false,
+      outcome: blocked('device.discover', 'CAPABILITY_UNAVAILABLE', '"adb devices -l" output was truncated; the device enumeration is incomplete'),
+    }
+  }
+  const entries = parseAdbDevicesL(list.text)
+  const probes = new Map<string, DeviceProbe>()
+  const fail = (value: OperationOutcome, extra: { candidates?: readonly string[] } = {}): { ok: false; outcome: DeviceSelectionFailure } => ({
+    ok: false,
+    outcome: {
+      ...value,
+      enumeration: enumerateDevices(entries, probes.size > 0 ? probes : undefined),
+      ...(extra.candidates !== undefined ? { candidates: extra.candidates } : {}),
+    },
+  })
+
+  if (serial !== undefined) {
+    if (entries.length === 0) {
+      return fail(blocked('device.discover', 'TARGET_REQUIRED', 'no devices are attached to this adb server'))
+    }
+    const matches = entries.filter((entry) => entry.serial === serial)
+    if (matches.length === 0) {
+      return fail(blocked('device.discover', 'TARGET_REQUIRED', `device is not attached: ${serial}`))
+    }
+    if (matches.length > 1) {
+      return fail(blocked('device.discover', 'TARGET_AMBIGUOUS', `adb reported ${matches.length} entries for ${serial}`), {
+        candidates: matches.map((entry) => `${entry.serial} (transport ${entryTransport(entry)})`),
+      })
+    }
+    const entry = matches[0] as AdbDeviceEntry
+    const probe = await probeDeviceEntry(deps, entry, generation)
+    probes.set(entryKey(entry), probe)
+    if (!probe.ok) return fail(probe.outcome)
+    // 显式点名等同于原版的手动选择：它也建立本会话目标，后续无 serial 调用优先复用。
+    memory.remember(key, probe.identity)
+    return {
+      ok: true,
+      selection: { identity: probe.identity, source: 'explicit-serial', enumeration: enumerateDevices(entries, probes) },
+    }
+  }
+
+  const online = entries.filter((entry) => entry.state === 'device')
+  // 先逐台探测完整身份；命令失败/输出截断是真实的能力失败，不降级成“该设备不存在”。
+  for (const entry of online) {
+    const probe = await probeDeviceEntry(deps, entry, generation)
+    probes.set(entryKey(entry), probe)
+    if (!probe.ok && probe.fatal) return fail(probe.outcome)
+  }
+  const enumeration = enumerateDevices(entries, probes)
+  const valid: { readonly entry: AdbDeviceEntry; readonly identity: DeviceIdentity }[] = []
+  for (const entry of online) {
+    const probe = probes.get(entryKey(entry))
+    if (probe?.ok) valid.push({ entry, identity: probe.identity })
+  }
+
+  // 1) 有效的会话目标优先：同 serial + 同 transport 且仍在线、身份仍完整才复用。
+  //    缓存失效时清除后重新选择；显式 observation 不经过这里，也绝不回退。
+  const remembered = memory.recall(key)
+  if (remembered !== undefined) {
+    const entry = online.find((candidate) =>
+      candidate.serial === remembered.serial
+      && entryTransport(candidate) === remembered.transportId)
+    const probe = entry === undefined ? undefined : probes.get(entryKey(entry))
+    if (probe?.ok && sameInstance(remembered, probe.identity).ok) {
+      return {
+        ok: true,
+        selection: { identity: probe.identity, source: 'session', enumeration },
+      }
+    }
+    memory.forget(key)
+  }
+
+  const physical = valid.filter(({ entry }) => deviceKind(entry.serial) === 'physical')
+  const emulators = valid.filter(({ entry }) => deviceKind(entry.serial) === 'emulator')
+  const select = (candidate: { readonly entry: AdbDeviceEntry; readonly identity: DeviceIdentity }, source: DeviceSelectionSource) => {
+    memory.remember(key, candidate.identity)
+    return { ok: true as const, selection: { identity: candidate.identity, source, enumeration } }
+  }
+
+  // 2) 唯一完整 physical 优先。
+  if (physical.length === 1) return select(physical[0] as { entry: AdbDeviceEntry; identity: DeviceIdentity }, 'physical-priority')
+  if (physical.length > 1) {
+    return fail(
+      blocked('device.discover', 'TARGET_AMBIGUOUS', `multiple physical devices have a complete identity; choose an explicit serial: ${physical.map(({ entry }) => entry.serial).join(', ')}`),
+      { candidates: physical.map(({ entry }) => entry.serial) },
+    )
+  }
+
+  // 3) 没有 physical 时，唯一完整 emulator 可以自动选中。
+  if (emulators.length === 1) return select(emulators[0] as { entry: AdbDeviceEntry; identity: DeviceIdentity }, 'single-emulator-priority')
+  if (emulators.length > 1) {
+    return fail(
+      blocked('device.discover', 'TARGET_AMBIGUOUS', `multiple emulators have a complete identity; choose an explicit serial: ${emulators.map(({ entry }) => entry.serial).join(', ')}`),
+      { candidates: emulators.map(({ entry }) => entry.serial) },
+    )
+  }
+
+  // 4) 零候选：仍然带出 adb 实际看到的状态与不可用原因，不能伪装成“没有任何设备”。
+  if (entries.length === 0) {
+    return fail(blocked('device.discover', 'TARGET_REQUIRED', 'no devices are attached to this adb server'))
+  }
+  if (online.length === 0) {
+    const states = entries.map((entry) => `${entry.serial} ${entry.state}`).join(', ')
+    return fail(blocked('device.discover', 'TARGET_REQUIRED', `no eligible device (state must be "device"); adb reports: ${states}`))
+  }
+  const reasons = enumeration.unavailable
+    .map((entry) => `${entry.serial} (${entry.kind}, ${entry.state}): ${entry.reason}`)
+    .join('; ')
+  return fail(blocked(
+    'device.discover',
+    'CAPABILITY_UNAVAILABLE',
+    `no device with a complete identity is available${reasons.length > 0 ? `: ${reasons}` : ''}`,
+  ))
 }
 
 /** 变更动作之前的立即复核：任何字段变化都要求新的观测与批准。 */
@@ -376,34 +688,53 @@ export async function verifyDevice(deps: DeviceDeps, expected: DeviceIdentity): 
 /* ------------------------------------------------------------------ 部署 */
 
 export interface DeviceRequest {
-  readonly action: 'discover' | 'install' | 'launch' | 'foreground'
+  readonly action: 'discover' | 'install' | 'launch' | 'foreground' | 'screenshot'
   readonly serial?: string
   readonly observationId?: string
   readonly artifact?: string
   readonly applicationId?: string
+  /** screenshot only：工作区内的新 PNG 路径。 */
+  readonly output?: string
 }
 
 export function parseDeviceRequest(args: Record<string, unknown>): DeviceRequest {
-  rejectUnknownKeys(args, ['action', 'serial', 'observationId', 'artifact', 'applicationId'])
-  const action = requireEnum(args.action, 'action', ['discover', 'install', 'launch', 'foreground'] as const)
-  // discover 也必须点名一台设备：本工具永不替调用方挑"第一台"。
-  const serial = requireText(args.serial, 'serial', 128)
+  rejectUnknownKeys(args, ['action', 'serial', 'observationId', 'artifact', 'applicationId', 'output'])
+  const action = requireEnum(args.action, 'action', ['discover', 'install', 'launch', 'foreground', 'screenshot'] as const)
+  const serial = args.serial === undefined ? undefined : requireText(args.serial, 'serial', 128)
   if (action === 'discover') {
-    if (args.observationId !== undefined || args.artifact !== undefined || args.applicationId !== undefined) {
-      throw new ArgumentError('discover does not take observationId, artifact or applicationId')
+    if (args.observationId !== undefined || args.artifact !== undefined || args.applicationId !== undefined || args.output !== undefined) {
+      throw new ArgumentError('discover does not take observationId, artifact, applicationId or output')
     }
-    return { action, serial }
+    return serial === undefined ? { action } : { action, serial }
   }
+  if (action === 'screenshot') {
+    if (args.artifact !== undefined || args.applicationId !== undefined) {
+      throw new ArgumentError('screenshot does not take artifact or applicationId; it captures the current screen only')
+    }
+    const output = requireRelativePath(args.output, 'output')
+    const observationId = args.observationId === undefined
+      ? undefined
+      : requireText(args.observationId, 'observationId', 128)
+    return {
+      action,
+      output,
+      ...(serial !== undefined ? { serial } : {}),
+      ...(observationId !== undefined ? { observationId } : {}),
+    }
+  }
+  // 其余动作必须在显式目标上执行：serial 与观测 id 都必需。
+  const explicitSerial = requireText(args.serial, 'serial', 128)
   const observationId = requireText(args.observationId, 'observationId', 128)
+  if (args.output !== undefined) throw new ArgumentError(`output is only valid for screenshot, not for ${action}`)
   if (action === 'install') {
     const artifact = requireText(args.artifact, 'artifact', 1024)
-    return { action, serial, observationId, artifact: requireArtifactPath(artifact) }
+    return { action, serial: explicitSerial, observationId, artifact: requireArtifactPath(artifact) }
   }
   const applicationId = requireText(args.applicationId, 'applicationId', 255)
   if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/u.test(applicationId)) {
     throw new ArgumentError('applicationId must be a reverse-DNS package name')
   }
-  return { action, serial, observationId, applicationId }
+  return { action, serial: explicitSerial, observationId, applicationId }
 }
 
 /** 产物只接受工作区内的相对路径；绝对路径与上跳一律拒绝。 */
@@ -416,17 +747,22 @@ function requireArtifactPath(value: string): string {
   return value
 }
 
-/** 无需批准的动作只有 discover（只读查询）；其余都要真实批准。 */
+/** 所有动作（含 discover）都需要真实批准；这段文字只描述将要发生的影响。 */
 export function describeDevicePlan(request: DeviceRequest, identity?: DeviceIdentity): string {
+  const target = identity?.serial ?? request.serial ?? 'the selected device'
   switch (request.action) {
     case 'discover':
-      return 'Run "adb devices -l" and "adb -s <serial> shell getprop" to observe the attached devices. This may start the adb server on this host. No device data is modified.'
+      return request.serial === undefined
+        ? 'Run "adb devices -l" and probe each online device with "adb -s <serial> shell getprop" to establish its identity, then select the session target, the only online physical device with a complete identity, or the only online emulator with a complete identity. This may start the adb server on this host. No device data is modified.'
+        : 'Run "adb devices -l" and "adb -s <serial> shell getprop" to observe the explicitly requested device. This may start the adb server on this host. No device data is modified.'
     case 'install':
-      return `Install ${request.artifact} on ${identity?.serial ?? request.serial} with "adb -s <serial> install -r <artifact>". It replaces the installed app with the same application id and writes the APK to the device.`
+      return `Install ${request.artifact} on ${target} with "adb -s <serial> install -r <artifact>". It replaces the installed app with the same application id and writes the APK to the device.`
     case 'launch':
-      return `Launch ${request.applicationId} on ${identity?.serial ?? request.serial} with a launcher-category monkey start. It changes the device's foreground application.`
+      return `Launch ${request.applicationId} on ${target} with a launcher-category monkey start. It changes the device's foreground application.`
     case 'foreground':
-      return `Read the current foreground activity on ${identity?.serial ?? request.serial} with "dumpsys activity activities". Read-only on the device.`
+      return `Read the current foreground activity on ${target} with "dumpsys activity activities". Read-only on the device.`
+    case 'screenshot':
+      return `Capture one PNG screenshot of ${target} with "adb -s <serial> shell screencap -p <device temp file>", pull it into the workspace at ${request.output}, and delete the device copy afterwards. The target is re-verified before capture. No app is installed, launched or stopped.`
   }
 }
 

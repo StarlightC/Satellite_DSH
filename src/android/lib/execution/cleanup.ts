@@ -32,11 +32,13 @@ export interface DeviceCleanup {
 export function createDeviceCleanup(options: {
   readonly runner: { readonly sandbox: SandboxLike; readonly subprocess: SubprocessLike }
   readonly adbPath: string
+  /** 与本次调用的探测/截图命令使用同一个 adb server endpoint。 */
+  readonly serverEndpoint?: string
   readonly serial: string
   readonly binding: { readonly root: string; readonly mode: SandboxMode; readonly workspaceRoot: string; readonly sessionId?: string }
 }): DeviceCleanup {
   const owned = new Set<string>()
-  const { runner, adbPath, serial, binding } = options
+  const { runner, adbPath, serial, binding, serverEndpoint } = options
   return {
     own(path) {
       if (!OWNED_PATH.test(path)) throw new Error(`refusing to register a non-owned device path for cleanup: ${path}`)
@@ -52,7 +54,7 @@ export function createDeviceCleanup(options: {
       try {
         const run = await runBounded(runner, {
           executable: adbPath,
-          args: ['-s', serial, 'shell', 'rm', '-f', path],
+          args: [...(serverEndpoint !== undefined ? ['-L', serverEndpoint] : []), '-s', serial, 'shell', 'rm', '-f', path],
           cwd: binding.root,
           mode: binding.mode,
           workspaceRoot: binding.workspaceRoot,

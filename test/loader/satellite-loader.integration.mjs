@@ -12,7 +12,7 @@
 // Run: npm run test:loader
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -229,7 +229,7 @@ test('version-control: first child tool is VC; real status/diff/log/stage/commit
   for (const [index, text] of childTexts.entries()) assert.doesNotMatch(text, /denied|拒绝|Error/i, `step ${index}: ${text}`)
   assert.match(childTexts[0], /feature\.txt/)
   // Exactly one real approval per write, both answered through the real service.
-  assert.equal(state.approvals.length, 2, JSON.stringify(state.approvals))
+  assert.equal(state.approvals.length, 2, JSON.stringify({ approvals: state.approvals, texts }))
   assert.ok(state.approvals.every((a) => a.toolName === 'satellite_version_control'))
   const audits = [...events.values()].flat().filter((e) => e.type === 'approval/asked' || e.type === 'approval/decided')
   assert.equal(audits.filter((e) => e.type === 'approval/decided' && e.data.outcome === 'allowed-once').length, 2)
@@ -466,6 +466,9 @@ async function withFakeExecution(run) {
     const out = /devices -l/.test(line)
       ? 'List of devices attached\nemulator-5554 device product:sdk model:sdk device:emu transport_id:1\n'
       : /getprop/.test(line) ? '[ro.boot.serialno]: [emulator-5554]\n' : ''
+    // The real sha256 verification still runs; only the transfer is simulated by
+    // placing the pulled bytes at the requested workspace path.
+    if (/\bpull\b/.test(line)) writeFileSync(join(world.repo, spec.argv.at(-1)), Buffer.alloc(64, 5))
     return { done: Promise.resolve({ exitCode: 0, signal: null }), terminate() {}, async waitForExit() { return true },
       collected: { stdout: reader(out), stderr: reader('') } }
   }
@@ -493,6 +496,7 @@ async function delegatedChildCall(tool, args, answer) {
   let base
   resetState()
   state.approvalAnswer = answer
+  const calls = Array.isArray(args) ? args : [args]
   const texts = []
   state.script = (req) => {
     if (req.kind === 'main') {
@@ -500,8 +504,8 @@ async function delegatedChildCall(tool, args, answer) {
       return req.toolResults === base ? { tool: 'satellite_node', args: { node: 'implement', task: `[node=implement] ${tool}` } } : { text: 'MAIN DONE' }
     }
     if (req.last?.role === 'tool') texts.push(req.last.text)
-    if (req.toolResults === 0) return { tool, args }
-    return { text: 'CHILD DONE' }
+    const call = calls[req.toolResults]
+    return call ? { tool, args: call } : { text: 'CHILD DONE' }
   }
   await runTurn(`delegated ${tool}`)
   return texts
@@ -571,6 +575,62 @@ test('delegated approval: Android device discover through the real Loader (allow
     assert.ok(decided.includes('allowed-once') && decided.includes('rejected'), JSON.stringify(decided))
     for (const child of childAgents) assert.equal((events.get(child.id) ?? []).filter((e) => e.type === 'approval/asked').length, 0)
   } finally { off?.() }
+})
+
+test('delegated approval: Android no-serial discover then screenshot through the real Loader', async () => {
+  await enableAndroidExecution()
+  const root = await mainAgent()
+  const approval = ctx.get('approval')
+  const childAgents = []
+  const off = ctx.on('agent/created', ({ agent }) => { if (agent.session.header.origin === 'subagent') childAgents.push(agent) })
+  const output = '.satellite/parity-shots/shot.png'
+  const outputDir = join(world.repo, '.satellite', 'parity-shots')
+  mkdirSync(outputDir, { recursive: true })
+  const calls = [
+    { action: 'discover' },
+    { action: 'screenshot', output },
+  ]
+  try {
+    await withFakeExecution(async (effects) => {
+      const texts = await delegatedChildCall('satellite_android_device', calls, 'allowed-once')
+      assert.equal(texts.length, 2, JSON.stringify(texts))
+      // Each device action asks the delegating parent exactly once through the real approval service.
+      assert.equal(state.approvals.length, 2, JSON.stringify({ approvals: state.approvals, texts }))
+      assert.ok(state.approvals.every((entry) => entry.agentId === root.id))
+      assert.ok(state.approvals.every((entry) => entry.toolName === 'satellite_android_device'))
+      assert.match(texts[0] ?? '', /"source":"single-emulator-priority"/, texts[0])
+      assert.match(texts[0] ?? '', /"observationId"/, texts[0])
+      assert.match(texts[1] ?? '', /"action":"device.screenshot"/, texts[1])
+      assert.match(texts[1] ?? '', /"status":"succeeded"/, texts[1])
+      assert.match(texts[1] ?? '', /"cleanup":"completed"/, texts[1])
+      assert.ok(effects.some((line) => /screencap/.test(line)), JSON.stringify(effects))
+      assert.ok(effects.some((line) => /\bpull\b/.test(line)), JSON.stringify(effects))
+      assert.ok(effects.some((line) => / rm -f /.test(line)), JSON.stringify(effects))
+      assert.equal(effects.some((line) => /monkey|install|dumpsys activity/.test(line)), false, JSON.stringify(effects))
+      assert.equal(existsSync(join(world.repo, output)), true)
+      assert.equal(readFileSync(join(world.repo, output)).length, 64)
+
+      // Same no-observation screenshot, but the parent rejects: approval covers
+      // discovery, so rejection must happen before any adb effect.
+      const afterAllowed = effects.length
+      const rejected = await delegatedChildCall('satellite_android_device', { action: 'screenshot', output }, 'rejected')
+      assert.match(rejected[0] ?? '', /APPROVAL_REJECTED|parent user rejected/, rejected[0])
+      assert.equal(state.approvals.length, 1, JSON.stringify(state.approvals))
+      assert.equal(effects.length, afterAllowed, `delegated rejected screenshot: zero adb ${rejected[0]}`)
+
+      approval.setPolicy(root, 'never')
+      try {
+        const never = await delegatedChildCall('satellite_android_device', { action: 'screenshot', output }, 'allowed-once')
+        assert.match(never[0] ?? '', /never/, never[0])
+        assert.equal(effects.length, afterAllowed, `delegated never screenshot: zero adb ${never[0]}`)
+      } finally { approval.setPolicy(root, 'ask') }
+    })
+    for (const child of childAgents) assert.equal(approval.effectivePolicy(child.session), 'never', 'child policy unchanged')
+    for (const child of childAgents) assert.equal((events.get(child.id) ?? []).filter((event) => event.type === 'approval/asked').length, 0)
+  } finally {
+    off?.()
+    rmSync(outputDir, { recursive: true, force: true })
+  }
 })
 
 test('delegated approval (execution recorder): skill script asks the parent once; only allowed-once reaches the shell seam', async () => {

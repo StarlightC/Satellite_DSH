@@ -21,13 +21,14 @@ import { isAbsoluteHostPathSyntax } from '../../../platform/paths.ts'
 
 import type { OperationEvidence, OperationOutcome, SandboxMode, ScopedExecution, SandboxLike, SubprocessLike } from './contracts.ts'
 import {
-  ArgumentError, blocked, requireEnum, requireInteger, requireRelativePath, requireText, rejectUnknownKeys,
+  ArgumentError, requireEnum, requireInteger, requireRelativePath, requireText, rejectUnknownKeys,
 } from './contracts.ts'
 import { runBounded } from './process.ts'
 import type { BoundedRunOutcome } from './process.ts'
+import { DEVICE_TMP_DIR, captureScreenshot, deviceTempPath } from './screenshot.ts'
 
-/** 设备上的临时目录：所有中间产物都写在这里，并在 finally 清理。 */
-export const DEVICE_TMP_DIR = '/data/local/tmp'
+/** 设备临时目录与截图链由 screenshot 模块统一持有；这里重导出以保持既有导入路径。 */
+export { DEVICE_TMP_DIR, SCREENSHOT_DIGEST_MAX_BYTES, deviceTempPath } from './screenshot.ts'
 
 export const MAX_JOURNEY_STEPS = 30
 export const MAX_TEXT_LENGTH = 1024
@@ -38,7 +39,6 @@ export const MAX_WAIT_MS = 30_000
 export const STEP_TIMEOUT_MS = 30_000
 /** 一次 UI dump 的文本上限。 */
 export const UI_DUMP_MAX_BYTES = 4 * 1024 * 1024
-export const SCREENSHOT_DIGEST_MAX_BYTES = 16 * 1024 * 1024
 
 /** 允许的按键白名单（`input keyevent` 的 KEYCODE_* 名）。 */
 export const JOURNEY_KEYS = Object.freeze([
@@ -89,6 +89,8 @@ export interface JourneyDeps {
   readonly exec: ScopedExecution
   /** 已解析的绝对 adb 路径；本模块不发起到处找 adb 的猜测。 */
   readonly adbPath: string
+  /** 已配置的 adb server endpoint；缺省时使用 adb 自己的默认 server。 */
+  readonly serverEndpoint?: string
   readonly operationTimeoutMs: number
   readonly outputMaxBytes: number
   /**
@@ -247,15 +249,13 @@ export function describeJourneyPlan(request: JourneyRequest): string {
  * 只构造 adb 之后的参数：可执行文件由 `runBounded` 通过 `executable` 统一前置，
  * 两处都加会把 adb 拼两次。
  */
-// 目标用 -s <serial>（与设备/模拟器工具一致）。transport/属性在动作前已复核，
+// 目标用 -s <serial>（与设备/模拟器工具一致），并优先绑定配置的 server endpoint：
+// 同一旅程内的探测/命令/清理必须落在同一个 adb world。transport/属性在动作前已复核，
 // 这里不再退回默认设备，也不用 transport_id——它随连接变化，不是稳定身份。
-const adb = (_deps: JourneyDeps, serial: string, args: readonly string[]): string[] => ['-s', serial, ...args]
-
-/** 设备临时路径：只由本模块生成，不接受调用方提供。 */
-export function deviceTempPath(suffix: string, token: string): string {
-  const safe = suffix.replace(/[^A-Za-z0-9._-]/gu, '')
-  return `${DEVICE_TMP_DIR}/satellite-${token}${safe ? `.${safe}` : ''}`
-}
+const adb = (deps: JourneyDeps, serial: string, args: readonly string[]): string[] => [
+  ...(deps.serverEndpoint !== undefined ? ['-L', deps.serverEndpoint] : []),
+  '-s', serial, ...args,
+]
 
 /** 从 `dumpsys activity activities` 文本里读出前台包名；读不出返回 undefined。 */
 export function parseForegroundPackage(text: string): string | undefined {
@@ -330,7 +330,7 @@ async function runCommand(
   context: RunContext,
   args: readonly string[],
   options: { readonly timeoutMs?: number; readonly stdin?: string; readonly outputMaxBytes?: number; readonly effect?: boolean } = {},
-): Promise<{ ok: true; stdout: string; stderr: string; truncated: boolean } | { ok: false; outcome: StepOutcome }> {
+): Promise<{ ok: true; stdout: string; stderr: string; truncated: boolean; exitCode: number | null } | { ok: false; outcome: StepOutcome }> {
   const { deps, request } = context
   if (deps.exec.signal.aborted) {
     return { ok: false, outcome: { ok: false, status: 'cancelled', code: 'CANCELLED', detail: 'cancelled before the next step' } }
@@ -371,7 +371,10 @@ async function runCommand(
     // 真实命令已经结束，但进程树没有被确认清理；不继续下一步。
     return { ok: false, outcome: { ok: false, status: 'failed', code: 'CLEANUP_FAILED', detail: 'device command could not be confirmed terminated' } }
   }
-  return { ok: true, stdout: run.result.stdout.text, stderr: run.result.stderr.text, truncated: run.result.stdout.truncated }
+  return {
+    ok: true, stdout: run.result.stdout.text, stderr: run.result.stderr.text,
+    truncated: run.result.stdout.truncated, exitCode: run.result.exitCode,
+  }
 }
 
 /** 删除一个设备临时文件；失败只记清理状态，不掩盖主结果。 */
@@ -397,62 +400,55 @@ async function removeDeviceFile(context: RunContext, path: string): Promise<bool
   return run.result.exitCode === 0 && !run.result.aborted && !run.result.timedOut
 }
 
-/** 拉回产物并用文件系统核对存在与摘要；核对不了就不算成功。 */
-async function verifyArtifact(
-  context: RunContext,
-  relativePath: string,
-): Promise<{ ok: true; evidence: OperationEvidence } | { ok: false; detail: string }> {
-  const target = await context.deps.fs.resolve(relativePath, { cwd: context.deps.binding.root, signal: context.deps.exec.signal })
-  const info = await context.deps.fs.stat(target, context.deps.exec.signal)
-  if (!info || info.type !== 'file') return { ok: false, detail: `pulled artifact is missing or not a regular file: ${relativePath}` }
-  if ((info.size ?? 0) <= 0) return { ok: false, detail: `pulled artifact is empty: ${relativePath}` }
-  let digest: string
-  try {
-    const bytes = await context.deps.fs.readBytes(target, context.deps.exec.signal, SCREENSHOT_DIGEST_MAX_BYTES)
-    digest = sha256(bytes)
-  } catch (error) {
-    return { ok: false, detail: `pulled artifact could not be read back for verification: ${error instanceof Error ? error.message : String(error)}` }
-  }
-  return {
-    ok: true,
-    evidence: {
-      kind: 'artifact',
-      source: context.deps.fs.processPath(target),
-      digest,
-    },
-  }
-}
-
-/** 父目录必须先存在：`adb pull` 不会替调用方建目录，缺目录要提前说清。 */
-async function requireParentDirectory(context: RunContext, relativePath: string): Promise<string | undefined> {
-  const parent = relativePath.includes('/') ? relativePath.slice(0, relativePath.lastIndexOf('/')) : '.'
-  const target = await context.deps.fs.resolve(parent, { cwd: context.deps.binding.root, signal: context.deps.exec.signal })
-  const info = await context.deps.fs.stat(target, context.deps.exec.signal)
-  if (!info || info.type !== 'directory') {
-    return `output directory does not exist in the workspace: ${parent === '.' ? '.' : parent}`
-  }
-  return undefined
-}
-
+/**
+ * journey 的 screenshot 步骤与设备工具的独立截图共用同一条链。
+ * 本层只负责把共享模块接到 journey 的有界命令端口与 cleanup 记账上。
+ */
 async function runScreenshot(context: RunContext, step: Extract<JourneyStep, { action: 'screenshot' }>): Promise<StepOutcome> {
-  const missingParent = await requireParentDirectory(context, step.output)
-  if (missingParent) return { ok: false, status: 'blocked', code: 'TARGET_REQUIRED', detail: missingParent }
-
-  const devicePath = deviceTempPath('png', context.token)
-  context.cleanupPaths.add(devicePath)
-  context.deps.cleanup?.own(devicePath)
-  const capture = await runCommand(context, adb(context.deps, context.request.serial, ['shell', 'screencap', '-p', devicePath]), { effect: true })
-  if (!capture.ok) return capture.outcome
-  if (capture.truncated) {
-    // screencap 到设备文件不应产生大量 stdout；被截断说明形状不符，不能当作成功。
-    return { ok: false, status: 'failed', detail: 'screencap produced unexpected truncated output; the device file was not confirmed' }
+  const { deps, request } = context
+  const result = await captureScreenshot({
+    fs: deps.fs,
+    binding: deps.binding,
+    serial: request.serial,
+    outputMaxBytes: deps.outputMaxBytes,
+    signal: deps.exec.signal,
+    port: {
+      async run(args, options) {
+        const run = await runCommand(context, adb(deps, request.serial, args), options)
+        if (!run.ok) {
+          return {
+            ok: false,
+            status: run.outcome.status ?? 'failed',
+            ...(run.outcome.code !== undefined ? { code: run.outcome.code } : {}),
+            detail: run.outcome.detail ?? 'device command failed',
+          }
+        }
+        return {
+          ok: true,
+          result: {
+            stdout: run.stdout,
+            stderr: run.stderr,
+            truncated: run.truncated,
+            exitCode: run.exitCode,
+          },
+        }
+      },
+      ownDeviceFile(path) {
+        context.cleanupPaths.add(path)
+        deps.cleanup?.own(path)
+      },
+    },
+  }, { output: step.output, token: context.token })
+  if (!result.ok) {
+    return {
+      ok: false,
+      // A journey step has no effect-unknown status; keep it a failure with the real detail.
+      status: result.status === 'effect-unknown' ? 'failed' : result.status,
+      ...(result.code !== undefined ? { code: result.code } : {}),
+      detail: result.detail,
+    }
   }
-
-  const pull = await runCommand(context, adb(context.deps, context.request.serial, ['pull', devicePath, step.output]))
-  if (!pull.ok) return pull.outcome
-  const verified = await verifyArtifact(context, step.output)
-  if (!verified.ok) return { ok: false, status: 'failed', detail: verified.detail }
-  return { ok: true, evidence: [verified.evidence] }
+  return { ok: true, evidence: [result.evidence] }
 }
 
 async function runAssertForeground(context: RunContext, step: Extract<JourneyStep, { action: 'assert-foreground' }>): Promise<StepOutcome> {

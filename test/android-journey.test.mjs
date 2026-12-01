@@ -37,7 +37,7 @@ function normalize(cwd, path) {
  * 假执行世界：记录 argv、维护一个内存文件表。
  * `respond` 可以覆盖单个命令的响应，用来造出截断、失败、超时与清理失败。
  */
-function harness({ respond, files = {}, dirs = [ROOT], mode = 'workspace-write', adbPath = '/usr/bin/adb', operationTimeoutMs = 120_000 } = {}) {
+function harness({ respond, files = {}, dirs = [ROOT], mode = 'workspace-write', adbPath = '/usr/bin/adb', serverEndpoint, operationTimeoutMs = 120_000 } = {}) {
   const calls = { spawn: [], confined: [], reads: [], terminated: 0, waited: 0 }
   const table = new Map(Object.entries(files).map(([path, value]) => [path, Buffer.from(value)]))
   const directories = new Set(dirs)
@@ -119,6 +119,7 @@ function harness({ respond, files = {}, dirs = [ROOT], mode = 'workspace-write',
     binding: { root: ROOT, mode, workspaceRoot: ROOT, sessionId: 's1' },
     exec,
     adbPath,
+    ...(serverEndpoint !== undefined ? { serverEndpoint } : {}),
     operationTimeoutMs,
     outputMaxBytes: 1024 * 1024,
   }
@@ -416,4 +417,56 @@ test('host adb absolute-path validation accepts drive and UNC syntax, not relati
   assert.equal(value.status, 'blocked')
   assert.match(value.error.message, /absolute path/)
   assert.equal(h.calls.spawn.length, 0)
+})
+
+/* ------------------------------------------------ 共享截图链的失败契约 */
+
+test('截图 screencap/pull 非零退出或旧产物存在时不产生、不覆盖截图', async () => {
+  const screencapFailed = harness({
+    dirs: [ROOT, `${ROOT}/out`],
+    respond: (args) => (args.join(' ').includes('screencap') ? { exitCode: 1, stderr: 'denied' } : undefined),
+  })
+  const first = await runJourney(screencapFailed.deps, request({ steps: [{ action: 'screenshot', output: 'out/a.png' }] }), Date.now())
+  assert.equal(first.status, 'failed')
+  assert.match(first.error.message, /screencap exited with 1/)
+  assert.equal(screencapFailed.calls.spawn.some((entry) => entry.argv.includes('pull')), false)
+  // 失败后仍然清理设备临时文件。
+  assert.equal(screencapFailed.calls.spawn.some((entry) => entry.argv.includes('rm')), true)
+  assert.equal(first.cleanup, 'completed')
+
+  const pullFailed = harness({
+    dirs: [ROOT, `${ROOT}/out`],
+    respond: (args) => {
+      const command = args.join(' ')
+      if (command.includes(' pull ')) return { exitCode: 1, stderr: 'denied' }
+      return { exitCode: 0 }
+    },
+  })
+  const second = await runJourney(pullFailed.deps, request({ steps: [{ action: 'screenshot', output: 'out/b.png' }] }), Date.now())
+  assert.equal(second.status, 'failed')
+  assert.match(second.error.message, /could not pull the screenshot/)
+  assert.equal(pullFailed.table.has(`${ROOT}/out/b.png`), false)
+
+  // 旧产物存在时在启动任何进程之前阻塞，内容保持不变。
+  const existing = harness({
+    dirs: [ROOT, `${ROOT}/out`],
+    files: { [`${ROOT}/out/old.png`]: Buffer.from('old') },
+  })
+  const third = await runJourney(existing.deps, request({ steps: [{ action: 'screenshot', output: 'out/old.png' }] }), Date.now())
+  assert.equal(third.status, 'blocked')
+  assert.equal(third.error.code, 'TARGET_CHANGED')
+  assert.match(third.error.message, /already exists/)
+  assert.equal(existing.calls.spawn.length, 0)
+  assert.equal(existing.table.get(`${ROOT}/out/old.png`).toString(), 'old')
+})
+
+test('配置 serverEndpoint 时截图命令与清理使用同一 adb endpoint', async () => {
+  const endpoint = 'tcp:127.0.0.1:5039'
+  const h = harness({ dirs: [ROOT, `${ROOT}/out`], serverEndpoint: endpoint })
+  const value = await runJourney(h.deps, request({ steps: [{ action: 'screenshot', output: 'out/shot.png' }] }), Date.now())
+  assert.equal(value.status, 'succeeded', JSON.stringify(value))
+  assert.ok(h.calls.spawn.length >= 3)
+  for (const entry of h.calls.spawn) {
+    assert.deepEqual(entry.argv.slice(0, 3), ['/usr/bin/adb', '-L', endpoint])
+  }
 })

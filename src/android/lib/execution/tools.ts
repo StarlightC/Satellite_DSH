@@ -30,10 +30,11 @@ import {
 } from './project.js'
 import type { DynamicProjectFacts, ObservationStore, StaticProjectFacts } from './project.js'
 import {
-  DEVICE_TOOL, adbRun, createDeviceLock, createDeviceObservationStore, describeDevicePlan,
-  identityDigest, observeDevice, parseDeviceRequest, parseForegroundPackage, prepareObservedTarget,
+  DEVICE_TOOL, adbRun, createDeviceLock, createDeviceObservationStore, createDeviceTargetMemory,
+  describeDevicePlan, discoverDeviceTarget, identityDigest, parseDeviceRequest, parseForegroundPackage,
+  prepareObservedTarget, targetSelectionKey,
 } from './device.js'
-import type { DeviceDeps, DeviceIdentity } from './device.js'
+import type { DeviceDeps, DeviceIdentity, DeviceRequest, DeviceSelectionSource } from './device.js'
 
 import {
   EMULATOR_TOOL, createOwnedResources, describeEmulatorPlan, parseEmulatorRequest,
@@ -42,6 +43,7 @@ import {
 import type { EmulatorDeps } from './emulator.js'
 import { describeCapturePlan, parseCaptureRequest, runCapture } from './capture.js'
 import type { CaptureDeps } from './capture.js'
+import { captureScreenshot } from './screenshot.js'
 import { JOURNEY_KEYS, describeJourneyPlan, parseJourneyRequest, runJourney } from './journey.js'
 import type { JourneyDeps } from './journey.js'
 import { detectHostPlatform, isAbsoluteHostPathSyntax } from '../../../platform/index.js'
@@ -466,6 +468,7 @@ export function registerAndroidExecutionTools(
   const observations = createObservationStore(() => Date.now(), () => randomUUID())
   const deviceObservations = createDeviceObservationStore(() => Date.now(), () => randomUUID())
   const deviceLock = createDeviceLock()
+  const deviceTargets = createDeviceTargetMemory()
   const ownedResources = createOwnedResources()
   const ownerScopes = new Set<string>()
   // 必须经 defineTool：它把作者 DSL 的 `required: true` 归一成 JSON Schema 的
@@ -504,7 +507,7 @@ export function registerAndroidExecutionTools(
   const disposers = [
     register(createProjectTool(ctx, getConfig, observations)),
     register(createBuildTool(ctx, getConfig, observations)),
-    register(createDeviceTool(ctx, getConfig, deviceObservations, deviceLock)),
+    register(createDeviceTool(ctx, getConfig, deviceObservations, deviceLock, deviceTargets)),
     register(createEmulatorTool(ctx, getConfig, ownedResources, ownerScopes)),
     register(createJourneyTool(ctx, getConfig, deviceObservations, deviceLock)),
     register(createCaptureTool(ctx, getConfig, deviceObservations, deviceLock)),
@@ -720,21 +723,207 @@ function deviceDeps(
   }
 }
 
+interface ScreenshotTarget {
+  readonly identity: DeviceIdentity
+  readonly observationId: string
+  readonly source: 'observation' | DeviceSelectionSource
+}
+
+/** 截图的 target 解析：显式观测绝不回退；没有观测时才做一次有界的自动发现/选择。 */
+async function resolveScreenshotTarget(
+  deps: DeviceDeps,
+  observations: ReturnType<typeof createDeviceObservationStore>,
+  targets: ReturnType<typeof createDeviceTargetMemory>,
+  exec: ScopedExecution,
+  config: AndroidExecutionConfig,
+  request: DeviceRequest,
+): Promise<{ ok: true; target: ScreenshotTarget } | { ok: false; outcome: OperationOutcome }> {
+  if (request.observationId !== undefined) {
+    const peeked = observations.getFor(request.observationId, exec.agent?.id ?? 'unknown')
+    if (!peeked.ok) return { ok: false, outcome: blocked('device.screenshot', peeked.code, peeked.message) }
+    if (request.serial !== undefined && request.serial !== peeked.observation.identity.serial) {
+      return { ok: false, outcome: blocked('device.screenshot', 'TARGET_CHANGED', 'request serial does not match the observation') }
+    }
+    return {
+      ok: true,
+      target: {
+        identity: peeked.observation.identity,
+        observationId: request.observationId,
+        source: 'observation',
+      },
+    }
+  }
+  const selection = await discoverDeviceTarget(
+    deps, targets, targetSelectionKey(exec, adbWorld(config)), request.serial, randomUUID(),
+  )
+  if (!selection.ok) return { ok: false, outcome: selection.outcome }
+  const observation = observations.put(
+    exec.agent?.id ?? 'unknown',
+    selection.selection.identity,
+    identityDigest(sha256, selection.selection.identity),
+  )
+  return {
+    ok: true,
+    target: {
+      identity: selection.selection.identity,
+      observationId: observation.id,
+      source: selection.selection.source,
+    },
+  }
+}
+
+/**
+ * 无观测截图只有一次批准，批准必须覆盖“发现/选择目标 + 截图”，因为批准之后才
+ * 允许运行任何 adb。显式 serial 只描述该目标；自动选择规则只在没有显式目标时出现。
+ */
+function describeScreenshotDiscoveryPlan(request: DeviceRequest): string {
+  const capture = `Then capture one PNG screenshot into ${request.output} with screencap, pull it into the workspace and `
+    + 'delete the device copy. The selected device is re-probed before capture. No app is installed, launched or stopped.'
+  if (request.serial !== undefined) {
+    return `No observation was supplied; the explicitly requested device ${request.serial} is used and no automatic target `
+      + `selection is performed. Run "adb devices -l" and "adb -s ${request.serial} shell getprop" to confirm that exact `
+      + `device (this may start the adb server), then continue only if it is online with a complete identity. ${capture}`
+  }
+  return 'No observation was supplied: this approval covers discovering the target and capturing the screenshot; '
+    + 'nothing runs before this approval. Run "adb devices -l" and probe each online device with '
+    + '"adb -s <serial> shell getprop" (this may start the adb server), then use the session target, the only online '
+    + 'physical device with a complete identity, then the only online emulator with a complete identity; multiple '
+    + `similar candidates fail instead of choosing one. ${capture}`
+}
+
+/** 执行已准备目标上的截图，并在返回前删掉本调用的设备副本；清理状态如实回报。 */
+async function runDeviceScreenshot(
+  services: Services,
+  binding: ProjectBinding,
+  deps: DeviceDeps,
+  exec: ScopedExecution,
+  config: AndroidExecutionConfig,
+  identity: DeviceIdentity,
+  output: string,
+  source: ScreenshotTarget['source'],
+): Promise<Record<string, unknown>> {
+  const serial = identity.serial
+  const cleanup = createDeviceCleanup({
+    runner: services.cleanupRunner,
+    adbPath: config.adbPath as string,
+    serial,
+    binding: {
+      root: binding.root, mode: binding.mode, workspaceRoot: binding.workspaceRoot,
+      ...(binding.sessionId !== undefined ? { sessionId: binding.sessionId } : {}),
+    },
+    ...(config.serverEndpoint !== undefined ? { serverEndpoint: config.serverEndpoint } : {}),
+  })
+  const devicePaths = new Set<string>()
+  let cleanupFailed = false
+  let cleaned = false
+  const cleanDeviceFiles = async () => {
+    if (cleaned) return
+    cleaned = true
+    for (const path of devicePaths) {
+      if (!(await cleanup.remove(path))) cleanupFailed = true
+    }
+  }
+  const target = { serial: identity.serial, transportId: identity.transportId, source }
+  try {
+    const result = await captureScreenshot({
+      fs: services.fs,
+      binding: { root: binding.root },
+      serial,
+      outputMaxBytes: config.outputMaxBytes,
+      signal: exec.signal,
+      port: {
+        async run(args) {
+          const run = await adbRun(deps, args, 'device.screenshot', { serial })
+          if (!run.ok) {
+            const failure = run.outcome
+            return {
+              ok: false,
+              status: failure.status === 'cancelled' || failure.status === 'failed'
+                || failure.status === 'blocked' || failure.status === 'effect-unknown'
+                ? failure.status
+                : 'blocked',
+              ...(failure.error !== undefined ? { code: failure.error.code } : {}),
+              detail: failure.error?.message ?? failure.status,
+            }
+          }
+          return {
+            ok: true,
+            result: { stdout: run.stdout, stderr: run.stderr, truncated: run.truncated, exitCode: run.exitCode },
+          }
+        },
+        ownDeviceFile(path) {
+          devicePaths.add(path)
+          cleanup.own(path)
+        },
+      },
+    }, { output, token: `${Date.now().toString(36)}-${randomUUID().slice(0, 8)}` })
+    await cleanDeviceFiles()
+    const cleanupState = devicePaths.size === 0 ? 'not-needed' as const : cleanupFailed ? 'failed' as const : 'completed' as const
+    if (!result.ok) {
+      return {
+        status: result.status,
+        action: 'device.screenshot',
+        evidence: [],
+        cleanup: cleanupState,
+        target,
+        output,
+        error: {
+          code: result.code ?? 'CAPABILITY_UNAVAILABLE',
+          message: cleanupFailed ? `${result.detail} (device temp cleanup: failed)` : result.detail,
+        },
+      }
+    }
+    if (cleanupFailed) {
+      return {
+        status: 'failed',
+        action: 'device.screenshot',
+        evidence: [result.evidence],
+        cleanup: 'failed',
+        target,
+        output,
+        artifact: result.evidence.source,
+        error: { code: 'CLEANUP_FAILED', message: 'the device screenshot copy could not be removed; the workspace artifact is present but cleanup failed' },
+      }
+    }
+    return {
+      status: 'succeeded',
+      action: 'device.screenshot',
+      evidence: [result.evidence],
+      cleanup: cleanupState,
+      target,
+      output,
+      artifact: result.evidence.source,
+    }
+  } finally {
+    await cleanDeviceFiles()
+  }
+}
+
+/** 目标记忆的 adb world：执行门已确认 adbPath 存在，这里只做形状收窄。 */
+function adbWorld(config: AndroidExecutionConfig): { adbPath: string; serverEndpoint?: string } {
+  return {
+    adbPath: config.adbPath as string,
+    ...(config.serverEndpoint !== undefined ? { serverEndpoint: config.serverEndpoint } : {}),
+  }
+}
+
 function createDeviceTool(
   ctx: AndroidToolContext,
   getConfig: () => AndroidExecutionConfig,
   observations: ReturnType<typeof createDeviceObservationStore>,
   lock: ReturnType<typeof createDeviceLock>,
+  targets: ReturnType<typeof createDeviceTargetMemory>,
 ) {
   return {
     name: DEVICE_TOOL,
-    description: 'Observe and operate one explicitly named Android device over adb. Every action, discover included, requires host approval (a delegated role asks its delegating parent session); discover only reads device identity, install, launch and foreground change or read device state. It never falls back to a default device and never provides arbitrary adb arguments.',
+    description: 'Observe and operate Android devices over adb. Every action, discover included, requires host approval (a delegated role asks its delegating parent session). discover observes one device (explicit serial or the session target, the only online physical device, or the only online emulator). screenshot captures the current screen into a new workspace PNG; install, launch and foreground change or read app/device state. It never falls back to a default device and never provides arbitrary adb arguments.',
     parameters: {
-      action: { type: 'string', enum: ['discover', 'install', 'launch', 'foreground'], required: true, description: 'discover: observe one serial and return an observation id. install: install a workspace APK. launch: start the app launcher. foreground: read the current foreground package.' },
-      serial: { type: 'string', description: 'Exact device serial, required for discover and every other action.' },
-      observationId: { type: 'string', description: 'Required for install/launch/foreground; must come from discover in this session.' },
+      action: { type: 'string', enum: ['discover', 'install', 'launch', 'foreground', 'screenshot'], required: true, description: 'discover: observe a device and return an observation id, source and enumeration. screenshot: capture the current screen to a new workspace PNG. install: install a workspace APK. launch: start the app launcher. foreground: read the current foreground package.' },
+      serial: { type: 'string', description: 'Exact device serial. Optional for discover and screenshot: without it the session target or the only physical/emulator device is used. Required for install/launch/foreground and must match the observation.' },
+      observationId: { type: 'string', description: 'Required for install/launch/foreground and must come from discover in this session. Optional for screenshot; when supplied it is re-verified and never falls back to automatic discovery.' },
       artifact: { type: 'string', description: 'install only: APK path relative to the session workspace.' },
       applicationId: { type: 'string', description: 'launch/foreground only: reverse-DNS package name.' },
+      output: { type: 'string', description: 'screenshot only: workspace-relative PNG path; the file must not already exist.' },
     },
     output: toolOutput,
     isConcurrencySafe: () => false,
@@ -755,29 +944,75 @@ function createDeviceTool(
         if (!hostPlatform.ok) return json(hostPlatform.outcome)
 
         if (request.action === 'discover') {
-          if (request.serial === undefined) return json(blocked('device.discover', 'TARGET_REQUIRED', 'serial is required'))
           const approved = await askApproval(services, exec, DEVICE_TOOL, hostPlatform.platform, describeDevicePlan(request))
           if (approved) return json(approved)
           const after = resolvePolicy(services.sandboxPolicy, exec.agent?.session)
           if (!after || policyKey(after) !== policyKey(binding)) {
             return json(blocked('device.discover', 'POLICY_CHANGED', 'session policy changed after approval; retry required'))
           }
-          const observed = await observeDevice(deps, request.serial, randomUUID())
-          if (!observed.ok) return json(observed.outcome)
+          const selection = await discoverDeviceTarget(
+            deps, targets, targetSelectionKey(exec, adbWorld(config)), request.serial, randomUUID(),
+          )
+          if (!selection.ok) return json(selection.outcome)
+          const identity = selection.selection.identity
           const observation = observations.put(
             exec.agent?.id ?? 'unknown',
-            observed.identity,
-            identityDigest(sha256, observed.identity),
+            identity,
+            identityDigest(sha256, identity),
           )
           return json({
             status: 'succeeded',
             action: 'device.discover',
-            evidence: [{ kind: 'device', source: observed.identity.serial, digest: observation.digest }],
+            evidence: [{ kind: 'device', source: identity.serial, digest: observation.digest }],
             cleanup: 'not-needed',
             observationId: observation.id,
             expiresAt: new Date(observation.expiresAt).toISOString(),
-            identity: observed.identity,
+            source: selection.selection.source,
+            enumeration: selection.selection.enumeration,
+            identity,
           })
+        }
+
+        if (request.action === 'screenshot') {
+          // A no-observation screenshot has exactly ONE approval and it must cover
+          // both discovery and the capture: no adb may run before that approval.
+          // Delegated callers already had this constraint (their gated services
+          // refuse effects before a permit); non-delegated callers now follow the
+          // same order instead of discovering first. With an observation, the
+          // approval names the already-peeked target and discovery never happens.
+          let target: ScreenshotTarget
+          if (request.observationId === undefined) {
+            const approved = await askApproval(
+              services, exec, DEVICE_TOOL, hostPlatform.platform, describeScreenshotDiscoveryPlan(request),
+            )
+            if (approved) return json(approved)
+            const resolved = await resolveScreenshotTarget(deps, observations, targets, exec, config, request)
+            if (!resolved.ok) return json(resolved.outcome)
+            target = resolved.target
+          } else {
+            const resolved = await resolveScreenshotTarget(deps, observations, targets, exec, config, request)
+            if (!resolved.ok) return json(resolved.outcome)
+            target = resolved.target
+            const approved = await askApproval(
+              services, exec, DEVICE_TOOL, hostPlatform.platform,
+              describeDevicePlan(request, target.identity),
+            )
+            if (approved) return json(approved)
+          }
+          const prepared = await prepareObservedTarget(deps, lock, observations, {
+            action: 'device.screenshot',
+            serial: target.identity.serial,
+            observationId: target.observationId,
+          }, binding)
+          if (!prepared.ok) return json(prepared.outcome)
+          try {
+            return json(await runDeviceScreenshot(
+              services, binding, deps, exec, config, prepared.identity,
+              request.output as string, target.source,
+            ))
+          } finally {
+            prepared.release()
+          }
         }
 
         // 批准理由必须引用**已核对**的目标：先解析观测，观测无效就不请求批准。
@@ -1315,6 +1550,7 @@ function deviceLikeDeps(
 ): JourneyDeps & CaptureDeps {
   const cleanup: DeviceCleanup = createDeviceCleanup({
     runner: services.cleanupRunner, adbPath: config.adbPath as string, serial,
+    ...(config.serverEndpoint !== undefined ? { serverEndpoint: config.serverEndpoint } : {}),
     binding: {
       root: binding.root, mode: binding.mode, workspaceRoot: binding.workspaceRoot,
       ...(binding.sessionId !== undefined ? { sessionId: binding.sessionId } : {}),
@@ -1332,6 +1568,7 @@ function deviceLikeDeps(
     },
     exec,
     adbPath: config.adbPath as string,
+    ...(config.serverEndpoint !== undefined ? { serverEndpoint: config.serverEndpoint } : {}),
     operationTimeoutMs: config.operationTimeoutMs,
     outputMaxBytes: config.outputMaxBytes,
   }

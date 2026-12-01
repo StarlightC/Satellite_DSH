@@ -134,6 +134,20 @@ test('执行工具注册前经过 defineTool 归一化（否则宿主会拒绝 D
   }
 })
 
+test('设备工具 schema 暴露 screenshot/output 且 serial 对 discover/screenshot 可选', () => {
+  const { ctx, catalog, calls } = setup()
+  apply(ctx)
+  catalog.defineNode('validate', { version: 1 })
+  const device = calls.tools.find((entry) => entry.tool?.name === 'satellite_android_device')?.tool
+  assert.ok(device, 'device tool registered')
+  const parameters = device.parameters
+  assert.deepEqual(parameters.required, ['action'])
+  assert.deepEqual(parameters.properties.action.enum, ['discover', 'install', 'launch', 'foreground', 'screenshot'])
+  assert.equal(typeof parameters.properties.output, 'object')
+  assert.match(parameters.properties.serial.description, /Optional for discover and screenshot/)
+  assert.match(parameters.properties.observationId.description, /Optional for screenshot/)
+})
+
 test('每个专项扩展跟随自己的插槽声明，未被声明的插槽不注册', () => {
   const { ctx, calls } = setup()
   apply(ctx)
