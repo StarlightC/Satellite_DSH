@@ -22,6 +22,20 @@ expectations, or repair the source to make a check pass.
 - where the raw output lives, and what it was truncated to;
 - what the check proves and what it does not.
 
+## Keep intermediate output in a run
+
+When a check needs its own scratch files, initialize one run directory with the
+base flow's
+[run-directory reference](../../satellite-base-flow/references/temp-artifacts.md)
+and write only inside it. Put the run id and path in the evidence record so the
+output can be found later.
+
+Collect all background jobs before cleaning up. `finish` a run only when its output
+is no longer needed; `keep` a failed run, or one whose output is still needed for
+review or acceptance. `cleanup` removes only a finished run with the matching
+credential; report whether the run was removed or retained. A failed run's evidence
+is retained by default; do not erase the only copy of a failed result to tidy up.
+
 ## Reuse without repeating blindly
 
 Record the evidence source and revision/digest, coverage, exact command, relevant

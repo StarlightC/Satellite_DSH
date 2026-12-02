@@ -28,6 +28,29 @@ When it is hard to bound the unit, when a review finding has to become a rework 
 or when you need the line between "checked here" and full verification, read
 [the unit boundaries reference](references/unit-boundaries.md).
 
+## Intermediate artifacts
+
+Agent-created intermediate files (logs, diffs, copies, generated fixtures) go only
+under one run directory, `.satellite/tmp/<run-id>/`, created with the helper from
+the base flow's
+[run-directory reference](../satellite-base-flow/references/temp-artifacts.md).
+Initialize before the first artifact and keep every scratch file in the returned
+path; do not create ad-hoc verification directories or write into `.satellite/`
+history.
+
+Collect every background job and its output before deciding the run's state. Then
+`finish` a completed run whose artifacts are discardable, or `keep` a failed run or
+one whose evidence is still needed for review or acceptance; failure evidence is
+retained by default. `cleanup` removes only a finished run with the matching token.
+A `keep` run is not permanent: only an explicit `release`, with the original
+credential and a stated reason, lifts it, normally by the later wrap-up node that
+holds this run's credential. Report the run id/path and what was removed or
+retained — "cleaned up" without that is not a report.
+
+The helper is an ordinary script invocation subject to this role's permissions,
+sandbox, and host approval; it is not a `satellite_skill_script_run` entry and does
+not change that tool.
+
 ## Role tier responsibilities
 
 The assigned tier changes the depth and scope of the same implementation method; it
