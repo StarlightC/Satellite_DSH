@@ -30,11 +30,14 @@ import {
 } from './project.js'
 import type { DynamicProjectFacts, ObservationStore, StaticProjectFacts } from './project.js'
 import {
-  DEVICE_TOOL, adbRun, createDeviceLock, createDeviceObservationStore, createDeviceTargetMemory,
-  describeDevicePlan, discoverDeviceTarget, identityDigest, parseDeviceRequest, parseForegroundPackage,
-  prepareObservedTarget, targetSelectionKey,
+  DEVICE_TOOL, adbRun, approvalGrantKey, createDeviceLock, createDeviceObservationStore,
+  createDeviceTargetMemory, createSessionGrantStore, describeDevicePlan, discoverDeviceTarget,
+  identityDigest, parseDeviceRequest, parseForegroundPackage, prepareObservedTarget, rootSessionOf,
+  targetSelectionKey,
 } from './device.js'
-import type { DeviceDeps, DeviceIdentity, DeviceRequest, DeviceSelectionSource } from './device.js'
+import type {
+  DeviceDeps, DeviceIdentity, DeviceRequest, DeviceSelectionSource, SessionGrantStore, SessionLookupLike,
+} from './device.js'
 
 import {
   EMULATOR_TOOL, createOwnedResources, describeEmulatorPlan, parseEmulatorRequest,
@@ -87,6 +90,8 @@ export interface AndroidExecutionConfig {
 export interface AndroidToolContext extends ServiceScope {
   readonly tools: { register(tool: unknown): () => void }
   effect(callback: () => (() => void | Promise<void>) | undefined): unknown
+  /** Cordis event subscription; absent in minimal test scopes. */
+  on?(name: string, listener: (session: unknown, event: unknown) => void): (() => void) | undefined
 }
 
 interface FsLike {
@@ -389,31 +394,131 @@ async function recheckPlatform(
   return undefined
 }
 
-/** 真实批准：只有 allowed-once 继续；其余结果如实映射到错误码。 */
+/** 设备类动作的审批复用键面：grant 统一归属根会话。 */
+interface ApprovalReuseSpec {
+  readonly actionType: string
+  readonly target?: string
+  readonly world: { readonly adbPath: string; readonly serverEndpoint?: string }
+}
+
+interface ApprovalGrants {
+  readonly store: SessionGrantStore
+  /** 按调用读取：服务在注册后才可解析，且可能随作用域刷新。 */
+  readonly sessions: () => SessionLookupLike | undefined
+  readonly approval: () => unknown
+}
+
+interface ApprovalGrantRequest {
+  readonly grants: ApprovalGrants
+  readonly reuse: ApprovalReuseSpec
+}
+
+interface ApprovalPolicySurface {
+  overrideOf?(session: unknown): unknown
+  config?: { readonly policy?: unknown }
+}
+
+type GrantPolicyState = 'ask' | 'non-ask' | 'unknown'
+
+/**
+ * 根会话当前有效审批策略。只有确认为 ask 才允许复用；确认非 ask（例如
+ * never）时整个根会话的 grant 都要作废；退化为纯 `request` 的适配器没有
+ * 可读策略面，沿用批准结果。
+ */
+function grantPolicyState(approval: unknown, session: unknown): GrantPolicyState {
+  if (!approval) return 'unknown'
+  const service = approval as ApprovalPolicySurface
+  if (typeof service.overrideOf === 'function') {
+    if (session === undefined) return 'unknown'
+    try {
+      const policy = service.overrideOf(session) ?? service.config?.policy
+      if (policy === 'ask') return 'ask'
+      return typeof policy === 'string' ? 'non-ask' : 'unknown'
+    } catch {
+      return 'unknown'
+    }
+  }
+  if (service.config !== undefined) {
+    if (service.config.policy === 'ask') return 'ask'
+    return typeof service.config.policy === 'string' ? 'non-ask' : 'unknown'
+  }
+  // 只有 request 的简化适配器没有可读策略：沿用批准结果，不凭空失效。
+  return 'ask'
+}
+
+/** 首次批准文案必须说明会话内同类动作不再询问。 */
+function reuseReason(reuse: ApprovalReuseSpec): string {
+  return reuse.target === undefined
+    ? ` Approving also covers later ${reuse.actionType} actions in this session; they will not ask again.`
+    : ` Approving also covers later ${reuse.actionType} actions on this target for the rest of this session; they will not ask again.`
+}
+
+/**
+ * 真实批准：只有 allowed-once 继续；其余结果如实映射到错误码。
+ *
+ * 设备类动作额外带 `grantRequest`：根会话内同一“平台 × adb world × 动作类型 ×
+ * 目标”只批准一次。命中时不再向父会话请求；委派调用改走 gate 的会话许可，
+ * 该许可在每次副作用前复核 grant 与根会话策略。
+ */
 async function askApproval(
   services: Services,
   exec: ScopedExecution,
   toolName: string,
   platform: SupportedPlatform,
   reason: string,
+  grantRequest?: ApprovalGrantRequest,
 ): Promise<OperationOutcome | undefined> {
   const before = await recheckPlatform(services, exec, toolName, platform)
   if (before) return before
   if (!exec.agent) return blocked(toolName, 'APPROVAL_UNAVAILABLE', 'tool call has no agent to route approval through')
+  const grant = grantRequest === undefined
+    ? undefined
+    : (() => {
+        const root = rootSessionOf(exec, grantRequest.grants.sessions())
+        const key = approvalGrantKey({
+          rootSession: root.id,
+          platformId: platform.id,
+          world: grantRequest.reuse.world,
+          actionType: grantRequest.reuse.actionType,
+          ...(grantRequest.reuse.target !== undefined ? { target: grantRequest.reuse.target } : {}),
+        })
+        const policyState = (): GrantPolicyState => grantPolicyState(grantRequest.grants.approval(), root.session)
+        return { store: grantRequest.grants.store, root, key, policyState }
+      })()
+  if (grant !== undefined) {
+    const policy = grant.policyState()
+    if (policy === 'ask' && grant.store.has(grant.root.id, grant.key)) {
+      gateOf(exec)?.adoptSessionGrant(() => {
+        if (!grant.store.has(grant.root.id, grant.key)) throw new Error('session approval grant no longer holds')
+        if (grant.policyState() !== 'ask') throw new Error('session approval policy no longer allows reuse')
+      })
+      return undefined
+    }
+    // 每次查询都重新判定策略：一旦不再是 ask（例如切到 never），整个根会话的
+    // grant 一并作废，而不只删除当前键，避免其它动作的旧许可复活。
+    if (policy === 'non-ask') grant.store.clearSession(grant.root.id)
+    else if (policy === 'unknown') grant.store.forget(grant.root.id, grant.key)
+  }
   let granted: Awaited<ReturnType<ApprovalLike['request']>>
   try {
     granted = await services.approval.request({
       agent: exec.agent,
       toolName,
       ...(exec.callId !== undefined ? { callId: exec.callId } : {}),
-      reason: `Host platform: ${platform.id}. ${reason}`,
+      reason: `Host platform: ${platform.id}. ${reason}${grantRequest === undefined ? '' : reuseReason(grantRequest.reuse)}`,
       signal: exec.signal,
     })
   } catch (error) {
     return blocked(toolName, 'APPROVAL_UNAVAILABLE', error instanceof Error ? error.message : String(error))
   }
   exec.signal.throwIfAborted()
-  if (granted === 'allowed-once') return recheckPlatform(services, exec, toolName, platform)
+  if (granted === 'allowed-once') {
+    const after = await recheckPlatform(services, exec, toolName, platform)
+    if (after) return after
+    // 拒绝/取消不写入；批准后策略已不是 ask 也不写。
+    if (grant !== undefined && grant.policyState() === 'ask') grant.store.add(grant.root.id, grant.key)
+    return undefined
+  }
   if (granted === 'cancelled') return cancelled(toolName, 'not-needed')
   return blocked(toolName, granted === 'unavailable' ? 'APPROVAL_UNAVAILABLE' : 'APPROVAL_REJECTED', approvalMessage(exec, granted))
 }
@@ -450,6 +555,55 @@ function mapRun(
   return { result }
 }
 
+/** grant 表与根会话策略面都属于当前 Android 执行实例，不在模块级共享。 */
+function createApprovalGrants(ctx: AndroidToolContext): ApprovalGrants {
+  const read = (name: string): unknown => {
+    try { return ctx.get(name) } catch { return undefined }
+  }
+  return {
+    store: createSessionGrantStore(),
+    sessions: () => read('sessions') as SessionLookupLike | undefined,
+    approval: () => read('approval'),
+  }
+}
+
+/** 根会话结束即失效；插件卸载由闭包销毁，这里再做一次显式清理。 */
+function clearGrantsOnSessionDisposed(
+  ctx: AndroidToolContext,
+  store: SessionGrantStore,
+): (() => void) | undefined {
+  if (typeof ctx.on !== 'function') return undefined
+  try {
+    return ctx.on('session/disposed', (session: unknown) => {
+      const id = (session as { readonly header?: { readonly id?: unknown } } | undefined)?.header?.id
+      if (typeof id === 'string') store.clearSession(id)
+    })
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 策略切到非 ask 时立即撤销该会话的整组 grant；查询时的复判仍然保留，
+ * 因为事件面不可用、乱序或会话日志被回放时不能只依赖监听。
+ */
+function clearGrantsOnPolicyChange(
+  ctx: AndroidToolContext,
+  store: SessionGrantStore,
+): (() => void) | undefined {
+  if (typeof ctx.on !== 'function') return undefined
+  try {
+    return ctx.on('session/event', (session: unknown, event: unknown) => {
+      const typed = event as { readonly type?: unknown; readonly data?: { readonly policy?: unknown } } | undefined
+      if (typed?.type !== 'approval/policy' || typed.data?.policy === 'ask') return
+      const id = (session as { readonly header?: { readonly id?: unknown } } | undefined)?.header?.id
+      if (typeof id === 'string') store.clearSession(id)
+    })
+  } catch {
+    return undefined
+  }
+}
+
 /* ------------------------------------------------------------------ 工具注册 */
 
 /**
@@ -471,6 +625,9 @@ export function registerAndroidExecutionTools(
   const deviceTargets = createDeviceTargetMemory()
   const ownedResources = createOwnedResources()
   const ownerScopes = new Set<string>()
+  const grants = createApprovalGrants(ctx)
+  const offSession = clearGrantsOnSessionDisposed(ctx, grants.store)
+  const offPolicy = clearGrantsOnPolicyChange(ctx, grants.store)
   // 必须经 defineTool：它把作者 DSL 的 `required: true` 归一成 JSON Schema 的
   // `required: [...]`。直接把带 DSL 的 spec 交给 tools.register 会被宿主拒绝
   // （JsonSchemaError: required is not supported on type "string"），行随即加载失败。
@@ -507,10 +664,10 @@ export function registerAndroidExecutionTools(
   const disposers = [
     register(createProjectTool(ctx, getConfig, observations)),
     register(createBuildTool(ctx, getConfig, observations)),
-    register(createDeviceTool(ctx, getConfig, deviceObservations, deviceLock, deviceTargets)),
-    register(createEmulatorTool(ctx, getConfig, ownedResources, ownerScopes)),
-    register(createJourneyTool(ctx, getConfig, deviceObservations, deviceLock)),
-    register(createCaptureTool(ctx, getConfig, deviceObservations, deviceLock)),
+    register(createDeviceTool(ctx, getConfig, deviceObservations, deviceLock, deviceTargets, grants)),
+    register(createEmulatorTool(ctx, getConfig, ownedResources, ownerScopes, grants)),
+    register(createJourneyTool(ctx, getConfig, deviceObservations, deviceLock, grants)),
+    register(createCaptureTool(ctx, getConfig, deviceObservations, deviceLock, grants)),
   ]
   // 组件卸载必须等待所有仍被本组件拥有的模拟器实例关闭（异步 disposer 会被 await）。
   ctx.effect(() => async () => {
@@ -518,6 +675,9 @@ export function registerAndroidExecutionTools(
   })
   return () => {
     for (const dispose of disposers.reverse()) dispose()
+    offSession?.()
+    offPolicy?.()
+    grants.store.clear()
   }
 }
 
@@ -586,15 +746,29 @@ function ensureOwnerScope(
   return { ok: true }
 }
 
+/** 模拟器动作的复用目标：serial 优先；owned 分支在该会话内解析为真实 serial。 */
+function emulatorApprovalTarget(
+  request: ReturnType<typeof parseEmulatorRequest>,
+  ownedResources: ReturnType<typeof createOwnedResources>,
+  exec: ScopedExecution,
+): string | undefined {
+  if (request.serial !== undefined) return request.serial
+  if (request.ownedResourceId !== undefined) {
+    return ownedResources.get(request.ownedResourceId, exec.agent?.id ?? 'unknown')?.serial ?? request.ownedResourceId
+  }
+  return request.avd
+}
+
 function createEmulatorTool(
   ctx: AndroidToolContext,
   getConfig: () => AndroidExecutionConfig,
   ownedResources: ReturnType<typeof createOwnedResources>,
   ownerScopes: Set<string>,
+  grants: ApprovalGrants,
 ) {
   return {
     name: EMULATOR_TOOL,
-    description: 'Manage one explicitly named Android emulator (AVD). list, start, stop, delete and create each require host approval. Only start keeps a process running: it becomes owned by this agent scope and is stopped on explicit stop, agent exit or plugin unload. Nothing is downloaded.',
+    description: 'Manage one explicitly named Android emulator (AVD). list, start, stop, delete and create each ask host approval once per session and target; the approved grant is reused for the same action type and target for the rest of that session (a delegated role asks its delegating parent session for the first approval). Only start keeps a process running: it becomes owned by this agent scope and is stopped on explicit stop, agent exit or plugin unload. Nothing is downloaded.',
     parameters: {
       action: { type: 'string', enum: ['list', 'start', 'stop', 'delete', 'create'], required: true, description: 'list: configured AVD names. start: boot one AVD and transfer it to this session. stop: stop an owned instance or, with serial, an observed one. delete: remove an AVD. create: create from an already installed system image.' },
       avd: { type: 'string', description: 'AVD name for start/delete/create.' },
@@ -638,7 +812,15 @@ function createEmulatorTool(
 
         const hostPlatform = await requireSupportedPlatform(services, exec, 'emulator')
         if (!hostPlatform.ok) return json(hostPlatform.outcome)
-        const approved = await askApproval(services, exec, EMULATOR_TOOL, hostPlatform.platform, describeEmulatorPlan(request))
+        const approvalTarget = emulatorApprovalTarget(request, ownedResources, exec)
+        const approved = await askApproval(services, exec, EMULATOR_TOOL, hostPlatform.platform, describeEmulatorPlan(request), {
+          grants,
+          reuse: {
+            actionType: `emulator.${request.action}`,
+            ...(approvalTarget !== undefined ? { target: approvalTarget } : {}),
+            world: adbWorld(config),
+          },
+        })
         if (approved) return json(approved)
         const after = resolvePolicy(services.sandboxPolicy, exec.agent?.session)
         if (!after || policyKey(after) !== policyKey(binding)) {
@@ -913,10 +1095,11 @@ function createDeviceTool(
   observations: ReturnType<typeof createDeviceObservationStore>,
   lock: ReturnType<typeof createDeviceLock>,
   targets: ReturnType<typeof createDeviceTargetMemory>,
+  grants: ApprovalGrants,
 ) {
   return {
     name: DEVICE_TOOL,
-    description: 'Observe and operate Android devices over adb. Every action, discover included, requires host approval (a delegated role asks its delegating parent session). discover observes one device (explicit serial or the session target, the only online physical device, or the only online emulator). screenshot captures the current screen into a new workspace PNG; install, launch and foreground change or read app/device state. It never falls back to a default device and never provides arbitrary adb arguments.',
+    description: 'Observe and operate Android devices over adb. The first time an action type runs on a device in a session, host approval is requested; the approved grant is reused for the same action type and device for the rest of that session (discover and a screenshot without an observation reuse per session, device and action type; without an explicit serial they reuse per session and action type). A delegated role asks its delegating parent session for the first approval. discover observes one device (explicit serial or the session target, the only online physical device, or the only online emulator). screenshot captures the current screen into a new workspace PNG; install, launch and foreground change or read app/device state. It never falls back to a default device and never provides arbitrary adb arguments.',
     parameters: {
       action: { type: 'string', enum: ['discover', 'install', 'launch', 'foreground', 'screenshot'], required: true, description: 'discover: observe a device and return an observation id, source and enumeration. screenshot: capture the current screen to a new workspace PNG. install: install a workspace APK. launch: start the app launcher. foreground: read the current foreground package.' },
       serial: { type: 'string', description: 'Exact device serial. Optional for discover and screenshot: without it the session target or the only physical/emulator device is used. Required for install/launch/foreground and must match the observation.' },
@@ -944,7 +1127,15 @@ function createDeviceTool(
         if (!hostPlatform.ok) return json(hostPlatform.outcome)
 
         if (request.action === 'discover') {
-          const approved = await askApproval(services, exec, DEVICE_TOOL, hostPlatform.platform, describeDevicePlan(request))
+          const approved = await askApproval(services, exec, DEVICE_TOOL, hostPlatform.platform, describeDevicePlan(request), {
+            grants,
+            // 显式 serial 必须进入键：A 设备的 discover 许可不得复用到 B。
+            reuse: {
+              actionType: 'device.discover',
+              ...(request.serial !== undefined ? { target: request.serial } : {}),
+              world: adbWorld(config),
+            },
+          })
           if (approved) return json(approved)
           const after = resolvePolicy(services.sandboxPolicy, exec.agent?.session)
           if (!after || policyKey(after) !== policyKey(binding)) {
@@ -983,7 +1174,15 @@ function createDeviceTool(
           let target: ScreenshotTarget
           if (request.observationId === undefined) {
             const approved = await askApproval(
-              services, exec, DEVICE_TOOL, hostPlatform.platform, describeScreenshotDiscoveryPlan(request),
+              services, exec, DEVICE_TOOL, hostPlatform.platform, describeScreenshotDiscoveryPlan(request), {
+                grants,
+                // 显式 serial 进键；只有未指定设备时才用会话级键。
+                reuse: {
+                  actionType: 'device.screenshot',
+                  ...(request.serial !== undefined ? { target: request.serial } : {}),
+                  world: adbWorld(config),
+                },
+              },
             )
             if (approved) return json(approved)
             const resolved = await resolveScreenshotTarget(deps, observations, targets, exec, config, request)
@@ -996,6 +1195,14 @@ function createDeviceTool(
             const approved = await askApproval(
               services, exec, DEVICE_TOOL, hostPlatform.platform,
               describeDevicePlan(request, target.identity),
+              {
+                grants,
+                reuse: {
+                  actionType: 'device.screenshot',
+                  target: target.identity.serial,
+                  world: adbWorld(config),
+                },
+              },
             )
             if (approved) return json(approved)
           }
@@ -1021,7 +1228,14 @@ function createDeviceTool(
         if (request.serial !== undefined && request.serial !== peeked.observation.identity.serial) {
           return json(blocked(request.action, 'TARGET_CHANGED', 'request serial does not match the observation'))
         }
-        const approved = await askApproval(services, exec, DEVICE_TOOL, hostPlatform.platform, describeDevicePlan(request, peeked.observation.identity))
+        const approved = await askApproval(services, exec, DEVICE_TOOL, hostPlatform.platform, describeDevicePlan(request, peeked.observation.identity), {
+          grants,
+          reuse: {
+            actionType: `device.${request.action}`,
+            target: peeked.observation.identity.serial,
+            world: adbWorld(config),
+          },
+        })
         if (approved) return json(approved)
         const prepared = await prepareObservedTarget(deps, lock, observations, request, binding)
         if (!prepared.ok) return json(prepared.outcome)
@@ -1579,10 +1793,11 @@ function createJourneyTool(
   getConfig: () => AndroidExecutionConfig,
   observations: ReturnType<typeof createDeviceObservationStore>,
   lock: ReturnType<typeof createDeviceLock>,
+  grants: ApprovalGrants,
 ) {
   return {
     name: JOURNEY_TOOL,
-    description: 'Run one bounded UI journey on an explicitly named device: a fixed list of tap/text/key/wait/assert steps with screenshot capture. Each step maps to one exact adb command; asserts that cannot be evaluated fail instead of passing. Requires host approval.',
+    description: 'Run one bounded UI journey on an explicitly named device: a fixed list of tap/text/key/wait/assert steps with screenshot capture. Each step maps to one exact adb command; asserts that cannot be evaluated fail instead of passing. Asks host approval once per session and device for the journey action type; the approved grant is reused for the rest of that session (a delegated role asks its delegating parent session for the first approval).',
     parameters: {
       serial: { type: 'string', required: true, description: 'Exact device serial; must match the observation.' },
       observationId: { type: 'string', required: true, description: 'Id from satellite_android_device discover. The device is re-verified and locked before the first step.' },
@@ -1631,7 +1846,10 @@ function createJourneyTool(
           return json(blocked('journey', 'TARGET_CHANGED', 'request serial does not match the observation'))
         }
         const approved = await askApproval(services, exec, JOURNEY_TOOL, hostPlatform.platform,
-          `${describeJourneyPlan(request)} Verified target: ${peeked.observation.identity.serial} (transport ${peeked.observation.identity.transportId}).`)
+          `${describeJourneyPlan(request)} Verified target: ${peeked.observation.identity.serial} (transport ${peeked.observation.identity.transportId}).`, {
+            grants,
+            reuse: { actionType: 'journey', target: request.serial, world: adbWorld(config) },
+          })
         if (approved) return json(approved)
         const after = resolvePolicy(services.sandboxPolicy, exec.agent?.session)
         if (!after || policyKey(after) !== policyKey(binding)) {
@@ -1662,10 +1880,11 @@ function createCaptureTool(
   getConfig: () => AndroidExecutionConfig,
   observations: ReturnType<typeof createDeviceObservationStore>,
   lock: ReturnType<typeof createDeviceLock>,
+  grants: ApprovalGrants,
 ) {
   return {
     name: CAPTURE_TOOL,
-    description: 'Run one bounded capture on an explicitly named device: logcat dump, screen recording, perfetto trace or meminfo. Each action completes start → bounded window → stop → pull → verify → cleanup inside one call, and artifacts are verified on disk. Requires host approval.',
+    description: 'Run one bounded capture on an explicitly named device: logcat dump, screen recording, perfetto trace or meminfo. Each action completes start → bounded window → stop → pull → verify → cleanup inside one call, and artifacts are verified on disk. Asks host approval once per session, device and capture action; each approved capture action is reused for the rest of that session (a delegated role asks its delegating parent session for the first approval).',
     parameters: {
       action: { type: 'string', enum: ['logcat', 'record', 'perfetto', 'memory'], required: true, description: 'Capture kind. memory requires applicationId; perfetto requires configPath.' },
       serial: { type: 'string', required: true, description: 'Exact device serial; must match the observation.' },
@@ -1698,7 +1917,10 @@ function createCaptureTool(
           return json(blocked('capture', 'TARGET_CHANGED', 'request serial does not match the observation'))
         }
         const approved = await askApproval(services, exec, CAPTURE_TOOL, hostPlatform.platform,
-          `${describeCapturePlan(request)} Verified target: ${peeked.observation.identity.serial} (transport ${peeked.observation.identity.transportId}).`)
+          `${describeCapturePlan(request)} Verified target: ${peeked.observation.identity.serial} (transport ${peeked.observation.identity.transportId}).`, {
+            grants,
+            reuse: { actionType: `capture.${request.action}`, target: request.serial, world: adbWorld(config) },
+          })
         if (approved) return json(approved)
         const after = resolvePolicy(services.sandboxPolicy, exec.agent?.session)
         if (!after || policyKey(after) !== policyKey(binding)) {

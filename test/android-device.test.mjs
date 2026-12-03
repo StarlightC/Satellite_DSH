@@ -358,6 +358,7 @@ test('discover 需要批准；无 serial 时按唯一在线 emulator 选择，�
   assert.equal(value.identity.transportId, '1')
   assert.equal(value.identity.bootSerial, 'emulator-5554')
   assert.equal(value.source, 'explicit-serial')
+  assert.equal(h.calls.approvals.length, 2, '无 serial 的会话级 grant 不覆盖显式 serial 键')
 })
 
 test('未连接或未授权的设备明确不可用，而不是退回别的设备', async () => {
@@ -615,6 +616,7 @@ test('旅程在观测有效时执行，并释放互斥锁（目标绑定回归�
   }, h.exec)
   assert.equal(again.status, 'succeeded')
   assert.doesNotMatch(String(again.error?.message ?? ''), /already using/)
+  assert.equal(h.calls.approvals.length, 2, 'discover + 首次 journey；第二次旅程复用同一 grant')
 })
 
 test('无效观测 id 不会先发出批准请求（A5 回归）', async () => {

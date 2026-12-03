@@ -9,7 +9,6 @@
  * - 只操作明确指定的 serial；绝不退回"默认第一台设备"。
  */
 
-import { approvalMessage } from '../../../lib/delegated-approval.ts'
 import type {
   ApprovalLike, OperationOutcome, PolicyLike, SandboxLike, ScopedExecution, SubprocessLike,
 } from './contracts.js'
@@ -271,6 +270,96 @@ export function targetSelectionKey(
   ])
 }
 
+/** 只读的会话查找面：用于把一个子会话回溯到根会话（不依赖具体 SessionStore 类型）。 */
+export interface SessionLookupLike {
+  get?(id: string): { readonly header?: { readonly id?: unknown; readonly parentSession?: unknown } } | undefined
+}
+
+/**
+ * 审批复用键：根会话 + 宿主平台 + adb world + 动作类型 + 目标。
+ * 平台或 adb world 变化时旧键自然不再命中，等价于 grant 失效。
+ */
+export function approvalGrantKey(params: {
+  readonly rootSession: string
+  readonly platformId: string
+  readonly world: { readonly adbPath: string; readonly serverEndpoint?: string }
+  readonly actionType: string
+  readonly target?: string
+}): string {
+  return JSON.stringify([
+    params.rootSession,
+    params.platformId,
+    'host-shared-v1',
+    params.world.adbPath,
+    params.world.serverEndpoint ?? 'default',
+    params.actionType,
+    params.target ?? '',
+  ])
+}
+
+/**
+ * 会话审批 grant 表：按根会话分组，只保存 allowed-once 的结果。
+ * 与观测表同一模式：属于当前 Android 执行实例，卸载即失效，不做跨进程共享。
+ */
+export function createSessionGrantStore() {
+  const grants = new Map<string, Set<string>>()
+  return {
+    has(rootSession: string, key: string): boolean {
+      return grants.get(rootSession)?.has(key) ?? false
+    },
+    add(rootSession: string, key: string): void {
+      const keys = grants.get(rootSession) ?? new Set<string>()
+      keys.add(key)
+      grants.set(rootSession, keys)
+    },
+    forget(rootSession: string, key: string): void {
+      const keys = grants.get(rootSession)
+      if (!keys) return
+      keys.delete(key)
+      if (keys.size === 0) grants.delete(rootSession)
+    },
+    /** 会话结束：该根会话及其子会话共享的 grant 全部失效。 */
+    clearSession(rootSession: string): void {
+      grants.delete(rootSession)
+    },
+    clear(): void {
+      grants.clear()
+    },
+    size(): number {
+      let total = 0
+      for (const keys of grants.values()) total += keys.size
+      return total
+    },
+  }
+}
+
+export type SessionGrantStore = ReturnType<typeof createSessionGrantStore>
+
+/**
+ * 根会话身份：沿 `header.parentSession` 回溯；能取到父 Session 时继续向上。
+ * 取不到父 Session 时仍以已知的父会话 id 作键（子代理共享根 grant 的最低保障）。
+ */
+export function rootSessionOf(
+  exec: ScopedExecution,
+  sessions?: SessionLookupLike,
+): { readonly id: string; readonly session?: unknown } {
+  const own = exec.agent?.session as
+    | { readonly header?: { readonly id?: unknown; readonly parentSession?: unknown } }
+    | undefined
+  let id = typeof own?.header?.id === 'string' ? own.header.id : exec.agent?.id ?? 'unknown'
+  let session: unknown = own
+  let parent = own?.header?.parentSession
+  const seen = new Set<string>([id])
+  for (let hop = 0; hop < 32 && typeof parent === 'string' && parent.length > 0 && !seen.has(parent); hop += 1) {
+    seen.add(parent)
+    id = parent
+    const looked = sessions?.get?.(parent)
+    session = looked
+    parent = looked?.header?.parentSession
+  }
+  return { id, ...(session !== undefined ? { session } : {}) }
+}
+
 /** 观测表：与构建观测同一套语义（不透明 id、按调用方隔离、会过期）。 */
 export function createDeviceObservationStore(
   now: () => number,
@@ -336,30 +425,6 @@ export function adbArgv(config: DeviceDeps['config'], target?: { serial?: string
   if (config.serverEndpoint) argv.push('-L', config.serverEndpoint)
   if (target?.serial) argv.push('-s', target.serial)
   return argv
-}
-
-async function approvalOutcome(
-  deps: DeviceDeps,
-  action: string,
-  reason: string,
-): Promise<OperationOutcome | undefined> {
-  const { services, exec } = deps
-  if (!exec.agent) return blocked(action, 'APPROVAL_UNAVAILABLE', 'tool call has no agent to route approval through')
-  let granted: Awaited<ReturnType<ApprovalLike['request']>>
-  try {
-    granted = await services.approval.request({
-      agent: exec.agent,
-      toolName: DEVICE_TOOL,
-      ...(exec.callId !== undefined ? { callId: exec.callId } : {}),
-      reason,
-      signal: exec.signal,
-    })
-  } catch (error) {
-    return blocked(action, 'APPROVAL_UNAVAILABLE', error instanceof Error ? error.message : String(error))
-  }
-  if (granted === 'allowed-once') return undefined
-  if (granted === 'cancelled') return cancelled(action, 'not-needed')
-  return blocked(action, granted === 'unavailable' ? 'APPROVAL_UNAVAILABLE' : 'APPROVAL_REJECTED', approvalMessage(exec, granted))
 }
 
 function runFailure(action: string, run: BoundedRunOutcome): OperationOutcome | undefined {

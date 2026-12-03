@@ -84,6 +84,13 @@ export interface BrokerIssuer {
 export interface BrokerConsumer {
   /** Whether this exact caller is a currently bound delegated child. */
   delegated(exec: BrokerExecution): boolean
+  /**
+   * Re-validate this exact delegated call right now. Returns why it no longer
+   * holds (delegation, sessions, parent call, tool definition, approval service
+   * and its current policy) or undefined. Used before reused session grants,
+   * which never pass through `request()` and therefore need the same review.
+   */
+  problem(exec: BrokerExecution, tool: unknown, toolName: string): string | undefined
   request(exec: BrokerExecution, tool: unknown, toolName: string, reason: string): Promise<BrokerDecision>
   dispose(): void
 }
@@ -148,11 +155,33 @@ export function createDelegatedApprovalBroker(): DelegatedApprovalBroker {
 
   function consumer(): BrokerConsumer {
     let disposed = false
+    const problemOf = (exec: BrokerExecution, tool: unknown, toolName: string, member: Member): string | undefined => {
+      const { spec } = member
+      if (disposed) return 'consumer plugin unloaded'
+      if (!member.active || issuerReleased) return 'delegation ended'
+      if (!spec.live()) return 'delegation no longer live'
+      if (exec.agent?.session !== spec.childSession) return 'child session replaced'
+      if (spec.parent.session !== spec.parentSession) return 'parent session replaced'
+      if (exec.signal.aborted || spec.signal.aborted) return 'call cancelled'
+      if (tool === undefined || spec.toolOf(toolName) !== tool) return 'tool definition is not the canonical consumer definition'
+      const approval = spec.parent.ctx?.get('approval') as ApprovalApi | undefined
+      if (approval === undefined || original(approval) !== member.parentApproval) return 'parent approval service unavailable or changed'
+      // Re-read the parent's CURRENT policy every time: the same service object may switch to never.
+      const policy = parentPolicy(approval, spec.parentSession)
+      if (policy === 'never') return 'parent session approval policy is "never": no prompt can be shown; nothing ran'
+      if (policy !== 'ask') return 'parent session approval policy unavailable; nothing ran'
+      return undefined
+    }
     return {
       dispose() { disposed = true },
       delegated(exec) {
         const member = exec.agent ? members.get(exec.agent) : undefined
         return member !== undefined && member.active
+      },
+      problem(exec, tool, toolName) {
+        const member = exec.agent ? members.get(exec.agent) : undefined
+        if (!member) return 'delegation ended'
+        return problemOf(exec, tool, toolName, member)
       },
       async request(exec, tool, toolName, reason) {
         const agent = exec.agent
@@ -160,22 +189,7 @@ export function createDelegatedApprovalBroker(): DelegatedApprovalBroker {
         if (!agent || !member) return { kind: 'direct' }
         const { spec } = member
         const deny = (outcome: Denied, why: string): BrokerDecision => ({ kind: 'denied', outcome, reason: why })
-        const problem = (): string | undefined => {
-          if (disposed) return 'consumer plugin unloaded'
-          if (!member.active || issuerReleased) return 'delegation ended'
-          if (!spec.live()) return 'delegation no longer live'
-          if (agent.session !== spec.childSession) return 'child session replaced'
-          if (spec.parent.session !== spec.parentSession) return 'parent session replaced'
-          if (exec.signal.aborted || spec.signal.aborted) return 'call cancelled'
-          if (tool === undefined || spec.toolOf(toolName) !== tool) return 'tool definition is not the canonical consumer definition'
-          const approval = spec.parent.ctx?.get('approval') as ApprovalApi | undefined
-          if (approval === undefined || original(approval) !== member.parentApproval) return 'parent approval service unavailable or changed'
-          // Re-read the parent's CURRENT policy every time: the same service object may switch to never.
-          const policy = parentPolicy(approval, spec.parentSession)
-          if (policy === 'never') return 'parent session approval policy is "never": no prompt can be shown; nothing ran'
-          if (policy !== 'ask') return 'parent session approval policy unavailable; nothing ran'
-          return undefined
-        }
+        const problem = (): string | undefined => problemOf(exec, tool, toolName, member)
         const callId = exec.callId
         if (typeof callId !== 'string' || callId.length === 0) return deny('unavailable', 'child call id missing')
         // One parent question per child call: replay or a second plan for the same call is denied.
@@ -190,7 +204,7 @@ export function createDelegatedApprovalBroker(): DelegatedApprovalBroker {
           const approval = spec.parent.ctx?.get('approval') as ApprovalApi
           const text = [
             `Delegated child approval: Satellite role agent ${agent.id} (run ${spec.runId}) requests ${toolName} in its own sandbox, child call ${callId}.`,
-            'Approving allows only this one child call; the next call asks again.',
+            'Approving allows this child request; unless the tool explicitly reuses an approved session grant, the next call asks again.',
             '',
             reason,
           ].join('\n')
@@ -275,6 +289,12 @@ export interface CallGate {
   check(): void
   /** Delegated: side-effect methods re-check the gate and cap the requested mode; otherwise identity. */
   wrap<T extends object>(services: T): T
+  /**
+   * Delegated: accept a session-scoped approval reuse instead of a new parent
+   * prompt. `validate` must throw when the grant no longer holds; it runs before
+   * every side effect together with the bound-service/policy re-check.
+   */
+  adoptSessionGrant(validate: () => void): void
   readonly denial: string | undefined
   release(): void
 }
@@ -320,6 +340,11 @@ export function createCallGate(options: CallGateOptions): CallGate {
     permit.check()
     const problem = bindingProblem()
     if (problem) throw new Error(`delegated approval no longer holds: ${problem}`)
+  }
+  /** Broker-side review: delegation liveness, parent call, sessions, approval service, tool definition. */
+  const delegationProblem = (): string | undefined => {
+    if (!delegated || !consumer) return undefined
+    return consumer.problem(exec, options.tool(), toolName)
   }
   /** A requested sandbox policy may never be wider than the child's snapshot. */
   const cap = (policy: unknown): void => {
@@ -413,6 +438,23 @@ export function createCallGate(options: CallGateOptions): CallGate {
       },
     },
     check,
+    adoptSessionGrant(validate: () => void) {
+      if (!delegated) return
+      if (released) throw new Error('delegated call already released')
+      if (permit) throw new Error('delegated call already has an approval')
+      let done = false
+      permit = {
+        check() {
+          if (done) throw new Error('delegated approval permit already released')
+          validate()
+          // A reused grant never went through request(): re-review the exact
+          // delegation, parent call and tool definition before every side effect.
+          const problem = delegationProblem()
+          if (problem) throw new Error(`delegated approval no longer holds: ${problem}`)
+        },
+        release() { done = true },
+      }
+    },
     wrap<T extends object>(services: T): T {
       if (!delegated) return services
       const out: Record<string, unknown> = { ...(services as Record<string, unknown>) }

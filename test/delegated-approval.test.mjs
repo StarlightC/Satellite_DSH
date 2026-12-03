@@ -226,6 +226,39 @@ test('changes after approval (revoke, parent, unload, approval/child service swa
   assert.equal(w.effects.length, 0)
 })
 
+test('adopted session grant still re-validates delegation, parent call, sessions, tool and approval service on every check', async () => {
+  const cases = [
+    ['revoked', (w) => w.unbind(), /delegation ended/],
+    ['node aborted', (w) => w.nodeCall.abort(), /cancelled/],
+    ['delegation not live', (w) => { w.flags.live = false }, /no longer live/],
+    ['child session replaced', (w) => { w.child.session = { id: 'other' } }, /child session replaced/],
+    ['parent session replaced', (w) => { w.parent.session = { id: 'other' } }, /parent session replaced/],
+    ['tool definition changed', (w) => { w.flags.toolOf = () => ({}) }, /canonical/],
+    ['approval service removed', (w) => { w.services.approval = undefined }, /approval service unavailable/],
+    ['parent policy never', (w) => { w.parentApproval.policy = 'never' }, /policy is "never"/],
+  ]
+  for (const [name, mutate, reason] of cases) {
+    const w = world()
+    const { gate } = w.call('c1')
+    gate.adoptSessionGrant(() => {})
+    assert.doesNotThrow(() => gate.check(), `${name}: an intact delegation still holds`)
+    mutate(w)
+    assert.throws(() => gate.check(), reason, name)
+    assert.equal(w.effects.length, 0, name)
+  }
+  // The grant's own validation still runs before the broker review.
+  const revoked = world()
+  const revokedCall = revoked.call('c1')
+  revokedCall.gate.adoptSessionGrant(() => { throw new Error('session grant revoked') })
+  assert.throws(() => revokedCall.gate.check(), /session grant revoked/)
+  // Releasing the call after adoption makes every later check fail.
+  const released = world()
+  const releasedCall = released.call('c1')
+  releasedCall.gate.adoptSessionGrant(() => {})
+  releasedCall.gate.release()
+  assert.throws(() => releasedCall.gate.check(), /released/)
+})
+
 test('child policy changes during the final confine await: no spawn', async () => {
   const w = world()
   const real = w.child_services.sandbox.confine
