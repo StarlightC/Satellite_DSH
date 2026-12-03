@@ -37,6 +37,16 @@ When acceptance covers several kinds of claim, read
 evidence per class, how to keep a runtime fact apart from business acceptance, and
 when a limit stays open.
 
+## Intermediate-artifact disposition
+
+The evidence includes what happened to the agent's own intermediate artifacts: the
+run id/path, whether the run was removed or retained, and why. A cleanup claim
+without the run path and its explicit finished state is not accepted; a failed run
+or evidence still needed must be reported as retained. Judge the claim against
+[the shared run-directory reference](../satellite-base-flow/references/temp-artifacts.md).
+Read-only acceptance does not create, finish, keep, release, or clean runs; a kept
+run that is still an acceptance subject is reported as retained, not released.
+
 ## State the limits
 
 Name, in one line each: what was not tested (platforms, variants, conditions), what

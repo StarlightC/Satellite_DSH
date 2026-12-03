@@ -61,6 +61,14 @@ bounded `terms`/`limit`; inspect candidates and freshness, then read original co
 Missing tools or indexes mean ordinary search, not initialization or rebuilding in
 this read-only task. Not every investigation needs an index.
 
+## Intermediate artifacts
+
+Investigation is read-only, so it creates no run directory. Do not call the
+temp-artifacts `init`, `finish`, `keep`, `release`, or `cleanup` commands. If an
+existing run must be inspected, `check` and ordinary reads are read-only. The shared
+rule is
+[the run-directory reference](../satellite-base-flow/references/temp-artifacts.md).
+
 ## Project skill scripts
 
 Only when a loaded project skill requires a script, first read

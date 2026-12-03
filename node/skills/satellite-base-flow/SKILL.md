@@ -63,6 +63,32 @@ suggestion / unverified), when a component looks unavailable, or when configurin
 component whose shape changed. Read it for those decisions only; do not restate its
 tables in the task packet.
 
+## Intermediate artifacts
+
+Agent-created temporary or intermediate files in a consumer project use one
+per-run directory, `.satellite/tmp/<run-id>/`, created with the plain Node helper
+at [scripts/temp-artifacts.mjs](scripts/temp-artifacts.mjs). Read
+[the run-directory reference](references/temp-artifacts.md) for the commands, the
+deletion boundary, and how to report the disposition.
+
+The helper takes the consumer project root explicitly and is located from this
+skill's resource base path; it does not find the project from `cwd`, the profile, or
+a development checkout. It is not a `satellite_skill_script_run` entry and does not
+change that tool's contract. Running it is an ordinary script invocation, still
+subject to the executing role's permissions, sandbox, and host approval.
+
+The executing node owns its run: `init` before the first artifact, keep every
+intermediate file in that path, and only after every background job has been
+collected does it `check` the run and either `cleanup` a finished, discardable run
+or `keep` evidence that must remain. Active and failed runs, and evidence still
+needed for review or acceptance, stay retained by default, but `keep` is not
+permanent: after the review or acceptance that needed the evidence is complete, a
+later writable executing node holding the original run credential can `release` it
+with an explicit reason and then use the normal finish/cleanup path. The parent
+coordinates nodes; it does not create, release, or clean a child's run on the
+child's behalf, and read-only investigation and acceptance must not create, finish,
+keep, release, or clean runs.
+
 ## Difficulty and reassignment
 
 Before choosing a solution, implementation, or review role, or when new evidence
@@ -118,6 +144,13 @@ relevant risk and normal-workflow evidence, not a copy of the reference.
    one necessary run, not a full suite per review. Stop at the stated stop condition.
    Necessary safety boundaries stay, and a light documentation edit needs no strongly
    coupled string test.
+8. Make a commitment only after verifying you can actually keep it, and never
+   promise what this session or your own control cannot deliver: state verifiable
+   facts and limits instead. Do not flatter or promise more to make the user
+   happier; mass-user average preferences do not represent professional users, so
+   weight professional judgment and factual accuracy higher when facing them. Do
+   only what the user asked: a plain commit or version-number edit does not run
+   tests, builds, or type checks unless the user explicitly asks for them.
 
 ## Proposing and relaying options
 

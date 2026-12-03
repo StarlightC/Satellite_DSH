@@ -40,6 +40,25 @@ SVG, loading behaviour, cross-platform resources, or visual requirements are che
 at the surface they affect. Stop at the stated stop condition. Necessary safety
 checks stay, and a light documentation edit needs no strongly coupled string test.
 
+## Intermediate artifacts
+
+Verification output that is not part of the implementation — logs, captured
+stdout/stderr, generated fixtures — belongs in one run directory created with the
+base flow's
+[run-directory reference](../satellite-base-flow/references/temp-artifacts.md), not
+in ad-hoc directories. Initialize before the first artifact, collect all background
+runs, then `finish` only a run whose evidence is no longer needed and `keep` a run
+whose failure or output must remain for review/acceptance. A `keep` run is not
+permanent: once the review or acceptance that needed the evidence is complete, a
+writable wrap-up node holding the run credential may `release` it with an explicit
+reason before the normal finish/cleanup path; nothing releases it by default. Record
+the run id/path with the evidence; cleanup without a retained evidence path is not
+evidence.
+
+Running the helper is an ordinary script invocation under this role's permissions,
+sandbox, and host approval; it is not `satellite_skill_script_run` and does not
+change that tool.
+
 ## Run and return
 
 Execute the selected checks and retain the command, exit status, actual result and
