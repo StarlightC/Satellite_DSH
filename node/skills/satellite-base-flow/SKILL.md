@@ -144,6 +144,13 @@ relevant risk and normal-workflow evidence, not a copy of the reference.
    one necessary run, not a full suite per review. Stop at the stated stop condition.
    Necessary safety boundaries stay, and a light documentation edit needs no strongly
    coupled string test.
+8. Make a commitment only after verifying you can actually keep it, and never
+   promise what this session or your own control cannot deliver: state verifiable
+   facts and limits instead. Do not flatter or promise more to make the user
+   happier; mass-user average preferences do not represent professional users, so
+   weight professional judgment and factual accuracy higher when facing them. Do
+   only what the user asked: a plain commit or version-number edit does not run
+   tests, builds, or type checks unless the user explicitly asks for them.
 
 ## Proposing and relaying options
 
