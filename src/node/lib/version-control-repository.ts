@@ -3,7 +3,7 @@ import { constants } from 'node:fs'
 import { lstat, open, readdir, readlink, realpath } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { deny, literalPath, validateLocalConfig } from './version-control-input.ts'
+import { deny, literalPath, validateLocalConfig, type UserIdentity } from './version-control-input.ts'
 
 export const digest = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex')
 export const inside = (root: string, path: string): boolean => path === root || (!relative(root, path).startsWith(`..${sep}`) && relative(root, path) !== '..' && !isAbsolute(relative(root, path)))
@@ -69,6 +69,8 @@ export interface RepositoryState {
   lockKey: string
   digest: string
   configDigest: string
+  /** Repository-local user.name/user.email, validated by the same parse as the config. */
+  configUser: UserIdentity
   attributesDigest: string
   indexDigest: string | null
   files: Map<string, string>
@@ -236,7 +238,7 @@ export async function observeRepository(workspaceRoot: string, repo: string): Pr
   }
   config = (await metadata(join(layout.commonDir, 'config')))?.toString('utf8') ?? ''
   if (!config) deny('local config required')
-  validateLocalConfig(config)
+  const configUser = validateLocalConfig(config)
   indexDigest = (await optionalStat(join(layout.gitDir, 'index'))) ? await regularDigest(join(layout.gitDir, 'index')) : null
   const readState = await repositoryReadState(layout)
   records.push(['readState', readState])
@@ -257,5 +259,5 @@ export async function observeRepository(workspaceRoot: string, repo: string): Pr
   if (again.identity !== identity || JSON.stringify(again.layout) !== JSON.stringify(layout)) deny('worktree layout changed while observing')
   const metadataStamp = await repositoryMetadataStamp(workspaceRoot, repo)
   if (metadataStamp !== initialStamp) deny('metadata changed while observing')
-  return { root, layout, identity, lockKey, digest: digest(JSON.stringify(records)), configDigest: digest(config), attributesDigest: digest(attributes ?? ''), indexDigest, files: new Map(), fileKinds: new Map(), locks, metadataStamp }
+  return { root, layout, identity, lockKey, digest: digest(JSON.stringify(records)), configDigest: digest(config), configUser, attributesDigest: digest(attributes ?? ''), indexDigest, files: new Map(), fileKinds: new Map(), locks, metadataStamp }
 }

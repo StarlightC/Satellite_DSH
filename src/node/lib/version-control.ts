@@ -4,13 +4,15 @@
  * Host-shared POSIX only. Full native file confinement is required for every spawn.
  * This does not isolate a malicious host Git binary or eliminate external last-instant races.
  */
-import { lstat, realpath } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { lstat, open, realpath, stat } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
-import { dirname, join } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join } from 'node:path'
 import { runBounded, type BoundedRunResult } from '../../lib/bounded-process.ts'
 import type { SandboxLike, SubprocessLike } from '../../lib/process-contracts.ts'
-import { deny, literalPath, parseGitRequest, type GitRequest } from './version-control-input.ts'
+import { deny, literalPath, parseGitRequest, parseUserIdentity, type GitRequest, type UserIdentity } from './version-control-input.ts'
 import { digest, inside, noSymlinkAncestors, observeRepository, observeTargets, repositoryLayout, repositoryReadState, repositoryMetadataStamp, type RepositoryState } from './version-control-repository.ts'
 
 export interface LocalGitDependencies {
@@ -34,6 +36,14 @@ export interface LocalGitDependencies {
    * directories (gitdir/commondir). Required when any of them is outside the workspace.
    */
   readonly verifyHostPaths?: (paths: readonly string[], signal: AbortSignal) => Promise<void>
+  /**
+   * Trusted host fact for the commit-only global Git config read (never model data).
+   * Tests inject a fake home; production defaults to the real home via os.homedir().
+   * The Git child environment still uses HOME=/nonexistent.
+   */
+  readonly homeDir?: string
+  /** Trusted host fact for $XDG_CONFIG_HOME; defaults to the absolute env value, else <home>/.config. */
+  readonly xdgConfigHome?: string
 }
 export interface FrozenSnapshot { readonly state: RepositoryState; readonly head: string | null; readonly policy: string; readonly workspaceRoot: string; readonly expiresAt: number; readonly deadline: number; readonly owner: string }
 export interface LocalGitResult {
@@ -86,8 +96,85 @@ const TTL = 5 * 60_000
 type Snapshot = FrozenSnapshot
 const expired = (snapshot: Snapshot): boolean => snapshot.expiresAt <= Date.now() || snapshot.deadline <= performance.now()
 interface IndexEntry { mode: string; oid: string; path: string }
+interface GitIdentity { readonly name: string; readonly email: string }
+const IDENTITY_MAX_BYTES = 512 * 1024, IDENTITY_MAX_LENGTH = 1024
 const ownerKey = (deps: LocalGitDependencies): string => JSON.stringify([deps.agent.id, deps.sessionId])
-const fullArgv = (args: readonly string[]): string[] => [ENV, '-i', ...CLEAN_ENV, GIT, ...FIXED, ...args]
+// The commit-only identity entries sit after CLEAN_ENV (which still pins HOME and
+// disables global config for Git itself) and are part of the approved argv.
+const fullArgv = (args: readonly string[], identity?: GitIdentity): string[] => [ENV, '-i', ...CLEAN_ENV,
+  ...(identity ? [
+    `GIT_AUTHOR_NAME=${identity.name}`, `GIT_AUTHOR_EMAIL=${identity.email}`,
+    `GIT_COMMITTER_NAME=${identity.name}`, `GIT_COMMITTER_EMAIL=${identity.email}`,
+  ] : []),
+  GIT, ...FIXED, ...(identity ? ['-c', 'user.useConfigOnly=true'] : []), ...args]
+/** Bounded best-effort read of one user-global config file. The fixed host path is
+ * never model data; a dotfile symlink is followed deliberately. lstat/stat keep a
+ * FIFO or device from ever reaching open(), O_NONBLOCK also covers the swap race,
+ * and the post-open fstat is the authoritative regular-file check. */
+async function readGlobalConfig(path: string): Promise<string | undefined> {
+  let target
+  try {
+    const entry = await lstat(path)
+    target = entry.isSymbolicLink() ? await stat(path) : entry
+  } catch { return undefined }
+  if (!target.isFile() || target.size > IDENTITY_MAX_BYTES) return undefined
+  let handle
+  try { handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK) } catch { return undefined }
+  try {
+    const before = await handle.stat()
+    if (!before.isFile() || before.size > IDENTITY_MAX_BYTES) return undefined
+    const bytes = Buffer.alloc(before.size + 1)
+    let offset = 0
+    while (offset < bytes.length) {
+      const read = await handle.read(bytes, offset, bytes.length - offset, offset)
+      if (!read.bytesRead) break
+      offset += read.bytesRead
+    }
+    return bytes.subarray(0, offset).toString('utf8')
+  } catch { return undefined }
+  finally { await handle.close() }
+}
+/** Git's ident sanitizer trims leading/trailing crud (controls, space, `, : ; " ' \ < >`)
+ * and removes `\n`, `<` and `>`; fmt_ident() refuses a strict identity whose name has no
+ * other character. Checking here keeps a value Git cannot represent from failing AFTER
+ * approval as an effect-unknown write. `.` is included because Git through 2.40
+ * counts it as crud at the edges, and no real name consists only of punctuation. */
+const GIT_IDENTITY_CRUD = /^[\x00-\x20.,;:"'\\<>]*$/
+function identityValue(value: string | undefined, origin: string): string | undefined {
+  if (value === undefined) return undefined
+  const trimmed = value.trim()
+  if (!trimmed) return undefined
+  if (trimmed.length > IDENTITY_MAX_LENGTH || /[\x00-\x1f\x7f]/.test(trimmed)) deny(`${origin} is not a usable commit identity value`)
+  if (GIT_IDENTITY_CRUD.test(trimmed)) deny(`${origin} has no usable characters after Git's identity sanitization`)
+  return trimmed
+}
+/**
+ * The trusted kernel, not Git, resolves the commit author/committer: repository-local
+ * user.name/user.email, then the real user-global config (Git order: XDG file, then
+ * ~/.gitconfig overriding it). Missing or unusable values refuse the commit instead of
+ * letting Git auto-detect an OS identity. Runs once, before approval; the resolved
+ * values are frozen into the approved argv and never re-read before the write.
+ */
+async function resolveCommitIdentity(deps: LocalGitDependencies, local: UserIdentity): Promise<GitIdentity> {
+  const localName = identityValue(local.name, 'repository config user.name')
+  const localEmail = identityValue(local.email, 'repository config user.email')
+  if (localName && localEmail) return { name: localName, email: localEmail }
+  const home = deps.homeDir ?? homedir()
+  const xdg = deps.xdgConfigHome !== undefined ? deps.xdgConfigHome : process.env.XDG_CONFIG_HOME
+  const files = [...(xdg && isAbsolute(xdg) ? [join(xdg, 'git/config')] : [join(home, '.config/git/config')]), join(home, '.gitconfig')]
+  const global: { name?: string; email?: string } = {}
+  for (const file of files) {
+    const source = await readGlobalConfig(file)
+    if (source === undefined) continue
+    const parsed = parseUserIdentity(source)
+    if (parsed.name !== undefined) global.name = parsed.name
+    if (parsed.email !== undefined) global.email = parsed.email
+  }
+  const name = localName ?? identityValue(global.name, 'global config user.name')
+  const email = localEmail ?? identityValue(global.email, 'global config user.email')
+  if (!name || !email) deny(`commit author identity unavailable: set user.name and user.email in the repository config or in the user's global Git config (${files.join(', ')}); refusing to let Git auto-detect an identity`)
+  return { name, email }
+}
 async function executableIdentity(): Promise<string> {
   const records = []
   for (const path of [ENV, GIT]) {
@@ -165,8 +252,8 @@ export function createLocalVersionControl(deps: LocalGitDependencies): {
             if (policy(write) !== initialPolicy) deny('policy changed')
             signal.throwIfAborted()
           }
-          const run = async (args: string[], write = false, outputMaxBytes = DISPLAY_BYTES): Promise<BoundedRunResult> => {
-            const argv = fullArgv(args)
+          const run = async (args: string[], write = false, outputMaxBytes = DISPLAY_BYTES, identity?: GitIdentity): Promise<BoundedRunResult> => {
+            const argv = fullArgv(args, identity)
             let launched = false
             // Once a write enters the provider boundary, a lost launch/result cannot
             // be presented as a safely retryable failure (spawn may throw after launch).
@@ -283,7 +370,7 @@ export function createLocalVersionControl(deps: LocalGitDependencies): {
             if (snap.state.files.get(path) !== state.files.get(path) || JSON.stringify(snap.state.fileKinds.get(path)) !== JSON.stringify(state.fileKinds.get(path))) deny('stage target changed since status')
           }
           if (state.locks.length) deny(`Git locks present (not removed): ${state.locks.join(', ')}`)
-          let args: string[], indexPatch: string | undefined
+          let args: string[], indexPatch: string | undefined, identity: GitIdentity | undefined
           if (r.action === 'stage') {
             await validatePaths(r.paths)
             args = ['add', '--', ...r.paths]
@@ -293,8 +380,9 @@ export function createLocalVersionControl(deps: LocalGitDependencies): {
             if (changed.exitCode === 0) deny('no staged change')
             indexPatch = (await read(['diff', '--cached', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', '--submodule=short', '--'], [0], INTERNAL_BYTES)).stdout.text
             args = ['commit', '--no-gpg-sign', '--no-verify', '-m', r.message]
+            identity = await resolveCommitIdentity(deps, state.configUser)
           }
-          const argv = fullArgv(args)
+          const argv = fullArgv(args, identity)
           const plan = {
             action: r.action, repository: state.root, layout: state.layout, ...(writableRoots ? { additionalWritableRoots: writableRoots } : {}), identity: state.identity, head, indexDigest: state.indexDigest,
             treeDigest: state.digest, configDigest: state.configDigest, attributesDigest: r.action === 'stage' ? digest(JSON.stringify([state.attributesDigest, targets!.attributesDigest])) : state.attributesDigest,
@@ -314,7 +402,7 @@ export function createLocalVersionControl(deps: LocalGitDependencies): {
           try { granted = await deps.approval.request({ agent: deps.agent, toolName: 'satellite_version_control', ...(callId ? { callId } : {}), reason, signal }) }
           catch { deny('approval service exception; denied') }
           if (granted !== 'allowed-once') deny(`approval ${granted}; denied`)
-          const result = await run(args, true)
+          const result = await run(args, true, DISPLAY_BYTES, identity)
           const unknown = result.aborted || result.timedOut || result.cleanup !== 'completed' || !!result.failureDetail || result.exitCode !== 0
           if (unknown) return { status: 'effect-unknown', action: r.action, exitCode: result.exitCode, stdout: result.stdout.text, stderr: result.stderr.text, stdoutTruncated: result.stdout.truncated, stderrTruncated: result.stderr.truncated, message: 'Write may have taken effect. Observe status before any new decision; never automatically retry.' }
           // Return only post-write facts, without a status/log round trip.

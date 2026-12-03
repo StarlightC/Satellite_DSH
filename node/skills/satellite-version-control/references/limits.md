@@ -58,6 +58,20 @@ unobserved worktree config, partial clones, alternate object sources, grafts and
 split index remain unsupported. Config is parsed locally before any Git startup;
 no untrusted Git invocation is used to parse it.
 
+Commit identity is resolved by the trusted kernel rather than by Git auto-detection.
+Repository-local `user.name`/`user.email` (from the already validated config parse)
+win; a missing field falls back to the real user-global files in Git's order —
+`$XDG_CONFIG_HOME/git/config` (or `<home>/.config/git/config`) and then
+`~/.gitconfig`, read through a bounded, non-executing scan that ignores includes,
+conditionals and every other key, and treats unreadable/oversized files as absent.
+The resolved pair is frozen into the same clean `env -i` argv as
+`GIT_AUTHOR_NAME/EMAIL` and `GIT_COMMITTER_NAME/EMAIL` plus
+`-c user.useConfigOnly=true`, so the approved plan shows the exact identity; the
+Git child still gets `HOME=/nonexistent` and `/dev/null` global config. If either
+value is missing or unusable the commit is refused before approval — Git is never
+allowed to guess an OS identity. This read serves only the commit: status, diff,
+log and stage keep the unchanged isolated environment.
+
 Execution entry → control:
 - Hooks (including reference-transaction), fsmonitor → fixed core.hooksPath=/dev/null
   and core.fsmonitor=false. Their repository settings need not be deleted.

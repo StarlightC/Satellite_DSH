@@ -335,8 +335,14 @@ test('handoff: danger parent still uses confined allowed-once stage+commit; chil
   const committed = await h.f.call(LOCAL, h.child, { request: { action: 'commit', repo: '.', message: 'fixture', expectedSnapshot: commitSnap.expectedSnapshot } })
   assert.equal(committed.value.status, 'succeeded', JSON.stringify(committed))
   assert.match(git(h.f.root, 'log', '--format=%s', '-1'), /fixture/)
-  // Provenance: the commit uses the fixture-local identity, never an ambient one.
+  // Provenance: the kernel resolves the fixture-local identity and injects it into
+  // the committed argv; the Git child still runs under HOME=/nonexistent.
   assert.equal(git(h.f.root, 'log', '--format=%an <%ae>|%cn <%ce>', '-1').trim(), 'Fixture <fixture@example.invalid>|Fixture <fixture@example.invalid>')
+  const commitSpec = h.tagged.parent.find(s => s.argv.includes('commit'))
+  for (const entry of ['GIT_AUTHOR_NAME=Fixture', 'GIT_AUTHOR_EMAIL=fixture@example.invalid', 'GIT_COMMITTER_NAME=Fixture', 'GIT_COMMITTER_EMAIL=fixture@example.invalid']) {
+    assert.ok(commitSpec.argv.includes(entry), entry)
+  }
+  assert.ok(commitSpec.argv.includes('HOME=/nonexistent')); assert.ok(commitSpec.argv.includes('user.useConfigOnly=true'))
   assert.equal(writeSpawns(h.tagged.child).length, 0)
 })
 

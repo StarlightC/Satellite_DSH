@@ -35,10 +35,13 @@ test('real vscode branch config and normal Git syntax/attrs stage and commit wit
 
 const signal = () => new AbortController().signal
 const within = (root, p) => p !== root && !relative(root, p).startsWith('..') && !isAbsolute(relative(root, p))
-async function fixture(t) {
+async function fixture(t, { identity = true } = {}) {
   const parent = await realpath(tmpdir())
   const root = await mkdtemp(join(parent, 'satellite-local-git-'))
   assert.equal(await realpath(root), root)
+  // Fake user home for the kernel's commit-identity read; never the real home.
+  const home = await mkdtemp(join(parent, 'satellite-git-home-'))
+  assert.equal(await realpath(home), home)
   // Every fixture write/delete checks its resolved absolute target and parents first.
   async function target(path, { existing = false } = {}) {
     const abs = resolve(root, path)
@@ -65,19 +68,24 @@ async function fixture(t) {
     // All fixture Git writes (including commits) are confined by this exact temp cwd.
     return execFileSync('/usr/bin/git', args, { cwd: root, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
   }
-  git(['init', '--quiet']); git(['config', 'user.name', 'Fixture']); git(['config', 'user.email', 'fixture@example.invalid'])
+  git(['init', '--quiet'])
+  if (identity) { git(['config', 'user.name', 'Fixture']); git(['config', 'user.email', 'fixture@example.invalid']) }
   t.after(async () => {
     assert.ok(isAbsolute(root) && dirname(root) === parent && root.startsWith(join(parent, 'satellite-local-git-')))
     assert.equal(await realpath(root), root)
     await rm(root, { recursive: true, force: true })
+    assert.ok(isAbsolute(home) && dirname(home) === parent && home.startsWith(join(parent, 'satellite-git-home-')))
+    await rm(home, { recursive: true, force: true })
   })
-  return { root, put, remove, target, git }
+  return { root, home, put, remove, target, git }
 }
 function host(f, options = {}) {
   const calls = { spawn: [], confine: [], approval: [], write: 0 }
   const state = { mode: 'workspace-write', workspaceRoot: f.root, sessionId: 'session', ...options.policy }
   const deps = {
     workspaceRoot: f.root, agent: { id: 'agent', session: {} }, sessionId: 'session', policy: () => state,
+    // Isolated fake user home: a missing identity test must never read the real ~/.gitconfig.
+    homeDir: options.homeDir ?? f.home, xdgConfigHome: options.xdgConfigHome ?? join(f.home, '.config'),
     sandbox: { async confine(argv, policy) {
       calls.confine.push({ argv, policy })
       return { argv: [...argv], enforcement: policy.mode === 'workspace-write' ? (options.writeEnforcement ?? 'full') : (options.enforcement ?? 'full'), denialSignatures: [] }
@@ -635,4 +643,196 @@ test('one combined diff returns explicit preview, while internal approval trunca
   const result = await h.exec({ action: 'commit', message: 'incomplete internal patch', expectedSnapshot: await h.snapshot() })
   assert.equal(result.status, 'blocked'); assert.match(result.message, /internal index\/approval/)
   assert.equal(h.calls.approval.length, 0); assert.equal(h.calls.write, 0)
+})
+
+test('commit identity is resolved by the kernel: repository config, then the injected global home, and refused when absent', async t => {
+  const provenance = ['log', '-1', '--format=%an <%ae>|%cn <%ce>']
+  const entries = (name, email) => [`GIT_AUTHOR_NAME=${name}`, `GIT_AUTHOR_EMAIL=${email}`, `GIT_COMMITTER_NAME=${name}`, `GIT_COMMITTER_EMAIL=${email}`]
+  const commitSpawn = h => h.calls.spawn.find(s => s.argv.includes('commit'))
+  await t.test('repository config wins and the resolved identity is in the approved argv', async t => {
+    const f = await fixture(t); await f.put('x', 'x')
+    await writeFile(join(f.home, '.gitconfig'), '[user]\n\tname = Global Name\n\temail = global@example.invalid\n')
+    const h = host(f)
+    assert.equal((await stage(h, ['x'])).status, 'succeeded')
+    const result = await h.exec({ action: 'commit', message: 'local identity', expectedSnapshot: await h.snapshot() })
+    assert.equal(result.status, 'succeeded', JSON.stringify(result))
+    assert.equal(f.git(provenance).trim(), 'Fixture <fixture@example.invalid>|Fixture <fixture@example.invalid>')
+    const spec = commitSpawn(h)
+    for (const entry of entries('Fixture', 'fixture@example.invalid')) assert.ok(spec.argv.includes(entry), entry)
+    assert.ok(spec.argv.includes('user.useConfigOnly=true'))
+    const plan = JSON.parse(h.calls.approval.at(-1).reason.split('\n').slice(1).join('\n'))
+    assert.deepEqual(plan.argv, spec.argv)
+    // Only the commit carries identity entries; reads and stage keep the unchanged clean env.
+    for (const other of h.calls.spawn.filter(s => s !== spec)) assert.ok(!other.argv.some(a => /^GIT_(AUTHOR|COMMITTER)_/.test(a)))
+  })
+  await t.test('the real global ~/.gitconfig is read by the kernel while the Git child env stays isolated', async t => {
+    const f = await fixture(t, { identity: false }); await f.put('x', 'x')
+    await writeFile(join(f.home, '.gitconfig'), '[user]\n\tname = Global Name\n\temail = global@example.invalid\n')
+    const h = host(f)
+    assert.equal((await stage(h, ['x'])).status, 'succeeded')
+    const result = await h.exec({ action: 'commit', message: 'global identity', expectedSnapshot: await h.snapshot() })
+    assert.equal(result.status, 'succeeded', JSON.stringify(result))
+    assert.equal(f.git(provenance).trim(), 'Global Name <global@example.invalid>|Global Name <global@example.invalid>')
+    const spec = commitSpawn(h)
+    for (const entry of entries('Global Name', 'global@example.invalid')) assert.ok(spec.argv.includes(entry), entry)
+    assert.ok(spec.argv.includes('HOME=/nonexistent')); assert.ok(spec.argv.includes('GIT_CONFIG_GLOBAL=/dev/null'))
+  })
+  await t.test('$XDG_CONFIG_HOME/git/config is read, and ~/.gitconfig overrides it as in Git', async t => {
+    const f = await fixture(t, { identity: false }); await f.put('x', 'x')
+    const xdg = join(f.home, 'xdg')
+    await mkdir(join(xdg, 'git'), { recursive: true })
+    await writeFile(join(xdg, 'git', 'config'), '[user]\n\tname = XDG Name\n\temail = xdg@example.invalid\n')
+    const h = host(f, { xdgConfigHome: xdg })
+    assert.equal((await stage(h, ['x'])).status, 'succeeded')
+    let result = await h.exec({ action: 'commit', message: 'xdg identity', expectedSnapshot: await h.snapshot() })
+    assert.equal(result.status, 'succeeded', JSON.stringify(result))
+    assert.equal(f.git(['log', '-1', '--format=%an <%ae>']).trim(), 'XDG Name <xdg@example.invalid>')
+    await f.put('y', 'y')
+    await writeFile(join(f.home, '.gitconfig'), '[user]\n\tname = Home Name\n\temail = home@example.invalid\n')
+    assert.equal((await stage(h, ['y'])).status, 'succeeded')
+    result = await h.exec({ action: 'commit', message: 'home overrides xdg', expectedSnapshot: await h.snapshot() })
+    assert.equal(result.status, 'succeeded', JSON.stringify(result))
+    assert.equal(f.git(['log', '-1', '--format=%an <%ae>']).trim(), 'Home Name <home@example.invalid>')
+  })
+  await t.test('a missing repository field falls back per field to the global file', async t => {
+    const f = await fixture(t); await f.put('x', 'x')
+    f.git(['config', '--unset', 'user.email'])
+    await writeFile(join(f.home, '.gitconfig'), '[user]\n\tname = Global Name\n\temail = global@example.invalid\n')
+    const h = host(f)
+    assert.equal((await stage(h, ['x'])).status, 'succeeded')
+    const result = await h.exec({ action: 'commit', message: 'mixed identity', expectedSnapshot: await h.snapshot() })
+    assert.equal(result.status, 'succeeded', JSON.stringify(result))
+    assert.equal(f.git(provenance).trim(), 'Fixture <global@example.invalid>|Fixture <global@example.invalid>')
+  })
+  await t.test('missing identity refuses before approval and never spawns a commit', async t => {
+    const f = await fixture(t, { identity: false }); await f.put('x', 'x')
+    const h = host(f)
+    assert.equal((await stage(h, ['x'])).status, 'succeeded')
+    const writes = h.calls.write, approvals = h.calls.approval.length
+    const result = await h.exec({ action: 'commit', message: 'no identity', expectedSnapshot: await h.snapshot() })
+    assert.equal(result.status, 'blocked', JSON.stringify(result))
+    assert.match(result.message, /identity unavailable/); assert.match(result.message, /refusing to let Git auto-detect/)
+    assert.equal(h.calls.write, writes); assert.equal(h.calls.approval.length, approvals)
+    assert.equal(h.calls.spawn.some(s => s.argv.includes('commit')), false)
+  })
+  await t.test('a global [include] is ignored, never followed', async t => {
+    const f = await fixture(t, { identity: false }); await f.put('x', 'x')
+    const included = join(f.home, 'included-config')
+    await writeFile(included, '[user]\n\tname = Included Name\n\temail = included@example.invalid\n')
+    await writeFile(join(f.home, '.gitconfig'), `[include]\n\tpath = ${included}\n`)
+    const h = host(f)
+    assert.equal((await stage(h, ['x'])).status, 'succeeded')
+    const result = await h.exec({ action: 'commit', message: 'included identity', expectedSnapshot: await h.snapshot() })
+    assert.equal(result.status, 'blocked', JSON.stringify(result))
+    assert.match(result.message, /identity unavailable/)
+    assert.equal(h.calls.spawn.some(s => s.argv.includes('commit')), false)
+  })
+})
+
+test('commit identity parsing follows Git config syntax: header-inline values, continuations, and refusal instead of guessing', async t => {
+  const globalValue = (f, key) => f.git(['config', '--file', join(f.home, '.gitconfig'), '--no-includes', '--get', key]).trim()
+  await t.test('a value on the section-header line is read like Git', async t => {
+    const f = await fixture(t, { identity: false }); await f.put('x', 'x')
+    await writeFile(join(f.home, '.gitconfig'), '[user] name = Inline Name\n\temail = inline@example.invalid\n')
+    assert.equal(globalValue(f, 'user.name'), 'Inline Name')
+    const h = host(f)
+    assert.equal((await stage(h, ['x'])).status, 'succeeded')
+    const result = await h.exec({ action: 'commit', message: 'inline identity', expectedSnapshot: await h.snapshot() })
+    assert.equal(result.status, 'succeeded', JSON.stringify(result))
+    assert.equal(f.git(['log', '-1', '--format=%an <%ae>']).trim(), 'Inline Name <inline@example.invalid>')
+  })
+  await t.test('a continuation on an unrelated key swallows the next [user] line, so no identity is guessed', async t => {
+    const f = await fixture(t, { identity: false }); await f.put('x', 'x')
+    // Git folds "[user]" into core.editor's value: the file has no user identity at all.
+    await writeFile(join(f.home, '.gitconfig'), '[core]\n\teditor = vim \\\n[user]\n\tname = Ghost Name\n\temail = ghost@example.invalid\n')
+    assert.throws(() => globalValue(f, 'user.name'))
+    assert.throws(() => globalValue(f, 'user.email'))
+    const h = host(f)
+    assert.equal((await stage(h, ['x'])).status, 'succeeded')
+    const result = await h.exec({ action: 'commit', message: 'ghost identity', expectedSnapshot: await h.snapshot() })
+    assert.equal(result.status, 'blocked', JSON.stringify(result))
+    assert.match(result.message, /identity unavailable/)
+    assert.equal(h.calls.spawn.some(s => s.argv.includes('commit')), false)
+  })
+  await t.test('syntax Git rejects makes the file contribute no identity instead of a guessed value', async t => {
+    const f = await fixture(t, { identity: false }); await f.put('x', 'x')
+    // Git rejects the whole file ("bad config line"), so neither field may be used.
+    await writeFile(join(f.home, '.gitconfig'), '[user]\n\tname = A\\q\n\temail = guessed@example.invalid\n')
+    assert.throws(() => f.git(['config', '--file', join(f.home, '.gitconfig'), '--no-includes', '--list']))
+    const h = host(f)
+    assert.equal((await stage(h, ['x'])).status, 'succeeded')
+    const result = await h.exec({ action: 'commit', message: 'bad escape', expectedSnapshot: await h.snapshot() })
+    assert.equal(result.status, 'blocked', JSON.stringify(result))
+    assert.match(result.message, /identity unavailable/)
+    assert.equal(h.calls.spawn.some(s => s.argv.includes('commit')), false)
+  })
+})
+
+test('the user-global config read is non-blocking and only reads regular files', async t => {
+  await t.test('a FIFO at ~/.gitconfig neither blocks the commit path nor supplies identity', { timeout: 15_000 }, async t => {
+    const f = await fixture(t, { identity: false }); await f.put('x', 'x')
+    execFileSync('/usr/bin/mkfifo', [join(f.home, '.gitconfig')])
+    const xdg = join(f.home, 'xdg')
+    await mkdir(join(xdg, 'git'), { recursive: true })
+    await writeFile(join(xdg, 'git', 'config'), '[user]\n\tname = XDG Name\n\temail = xdg@example.invalid\n')
+    const h = host(f, { xdgConfigHome: xdg })
+    assert.equal((await stage(h, ['x'])).status, 'succeeded')
+    const result = await h.exec({ action: 'commit', message: 'fifo skipped', expectedSnapshot: await h.snapshot() })
+    assert.equal(result.status, 'succeeded', JSON.stringify(result))
+    assert.equal(f.git(['log', '-1', '--format=%an <%ae>']).trim(), 'XDG Name <xdg@example.invalid>')
+  })
+  await t.test('a dotfile symlink to a regular file is still followed', async t => {
+    const f = await fixture(t, { identity: false }); await f.put('x', 'x')
+    await mkdir(join(f.home, 'dotfiles'), { recursive: true })
+    await writeFile(join(f.home, 'dotfiles', 'gitconfig'), '[user]\n\tname = Symlink Name\n\temail = symlink@example.invalid\n')
+    await symlink(join(f.home, 'dotfiles', 'gitconfig'), join(f.home, '.gitconfig'))
+    const h = host(f)
+    assert.equal((await stage(h, ['x'])).status, 'succeeded')
+    const result = await h.exec({ action: 'commit', message: 'symlinked identity', expectedSnapshot: await h.snapshot() })
+    assert.equal(result.status, 'succeeded', JSON.stringify(result))
+    assert.equal(f.git(['log', '-1', '--format=%an <%ae>']).trim(), 'Symlink Name <symlink@example.invalid>')
+  })
+})
+
+test('commit identity values Git would sanitize to nothing are refused before approval', async t => {
+  const oracle = (f, name) => execFileSync('/usr/bin/git', ['var', 'GIT_AUTHOR_IDENT'], {
+    cwd: f.root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    env: { PATH: '/usr/bin:/bin', HOME: f.root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', LC_ALL: 'C', GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: 'oracle@example.invalid' },
+  })
+  await t.test('a crud-only user.name is refused before approval', async t => {
+    const f = await fixture(t); await f.put('x', 'x')
+    f.git(['config', 'user.name', '<>'])
+    // Independent oracle: Git itself refuses this name.
+    assert.throws(() => oracle(f, '<>'), /disallowed characters/)
+    const h = host(f)
+    assert.equal((await stage(h, ['x'])).status, 'succeeded')
+    const writes = h.calls.write, approvals = h.calls.approval.length
+    const result = await h.exec({ action: 'commit', message: 'empty name', expectedSnapshot: await h.snapshot() })
+    assert.equal(result.status, 'blocked', JSON.stringify(result))
+    assert.match(result.message, /repository config user\.name has no usable characters/)
+    assert.equal(h.calls.write, writes); assert.equal(h.calls.approval.length, approvals)
+    assert.equal(h.calls.spawn.some(s => s.argv.includes('commit')), false)
+  })
+  await t.test('a crud-only user.email is refused before approval', async t => {
+    const f = await fixture(t); await f.put('x', 'x')
+    f.git(['config', 'user.email', '<>'])
+    const h = host(f)
+    assert.equal((await stage(h, ['x'])).status, 'succeeded')
+    const writes = h.calls.write, approvals = h.calls.approval.length
+    const result = await h.exec({ action: 'commit', message: 'empty email', expectedSnapshot: await h.snapshot() })
+    assert.equal(result.status, 'blocked', JSON.stringify(result))
+    assert.match(result.message, /repository config user\.email has no usable characters/)
+    assert.equal(h.calls.write, writes); assert.equal(h.calls.approval.length, approvals)
+    assert.equal(h.calls.spawn.some(s => s.argv.includes('commit')), false)
+  })
+  await t.test('punctuation inside a real name is not treated as crud', async t => {
+    const f = await fixture(t); await f.put('x', 'x')
+    f.git(['config', 'user.name', "J. Doe-O'Brien"])
+    f.git(['config', 'user.email', 'j.doe@example.invalid'])
+    const h = host(f)
+    assert.equal((await stage(h, ['x'])).status, 'succeeded')
+    const result = await h.exec({ action: 'commit', message: 'punctuated name', expectedSnapshot: await h.snapshot() })
+    assert.equal(result.status, 'succeeded', JSON.stringify(result))
+    assert.equal(f.git(['log', '-1', '--format=%an <%ae>']).trim(), "J. Doe-O'Brien <j.doe@example.invalid>")
+  })
 })
