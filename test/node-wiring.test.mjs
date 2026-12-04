@@ -6,6 +6,7 @@ import { DEFAULT_CONFIG } from '../lib/node/lib/config.js'
 
 import { createAndroidValidationContext } from '../lib/android/lib/extension.js'
 import { ANDROID_SKILL_NAMES, createAndroidNodeExtensions } from '../lib/android/lib/node-extensions.js'
+import { createAndroidProjectKindProviders } from '../lib/android/lib/project-kind.js'
 import { createNodeCatalog, MATCH_YES, READY } from '../lib/contracts.js'
 import { createSlotRegistry } from '../lib/registry.js'
 import { resourceDirFrom } from '../lib/skills.js'
@@ -106,6 +107,8 @@ function setup({
   laterAgentListeners = [],
   // 会话工作区：`RoleConfig.cwd` 的包含关系与存在性都以它为边界。
   workspace = '/fake/project',
+  // 可替换的会话工作区文件系统；false 模拟宿主未提供 fs（projectKind 无法自动识别）。
+  workspaceFs,
   // F1 回归：允许测试替换 skills.snapshot 的实现。
   skillsSnapshot,
   // 子 Agent 进入 active 后、本次运行结果返回前执行：用于真实地调用 child 作用域工具。
@@ -129,6 +132,10 @@ function setup({
   }
   const disposers = []
   const skillNames = new Set()
+  // 默认是一份可读的普通项目（无 Android 标记）；`workspaceFs: false` 模拟读不到。
+  const fsService = workspaceFs === false
+    ? undefined
+    : (workspaceFs ?? fakeWorkspaceFiles({ root: workspace }))
   const sessionListeners = []
   const agentListeners = [...earlierAgentListeners]
   const runListeners = { 'subagent/start': [], 'subagent/end': [], 'tools/result': [] }
@@ -257,6 +264,7 @@ function setup({
       }
       if (name === 'agents') return { get: (id) => LIVE.get(id) }
       if (name === 'workingDirectory') return { ensure: async () => workspace }
+      if (name === 'fs') return fsService
       if (name === 'llm') return llm
       if (name === 'subagentModelSelection') return selection
       if (name === 'sandboxPolicy' && withSandboxPolicy) return sandboxPolicy
@@ -377,10 +385,64 @@ function fakeExec(id = 'session-1', mode = 'workspace-write') {
 
 /** 模拟 Android 组件：注册自己的技能与扩展（与真实入口同一份声明）。 */
 function mountAndroid({ registry, skillNames }) {
-  for (const extension of [createAndroidValidationContext(), ...createAndroidNodeExtensions()]) {
+  for (const extension of [
+    ...createAndroidProjectKindProviders(),
+    createAndroidValidationContext(),
+    ...createAndroidNodeExtensions(),
+  ]) {
     registry.register(extension)
   }
   for (const name of ANDROID_SKILL_NAMES) skillNames.add(name)
+}
+
+/**
+ * 内存会话工作区：只实现节点注入给扩展的只读读取面。
+ * 目录由文件路径推导，便于构造 Android/Node 两类项目夹具。
+ */
+function fakeWorkspaceFiles({ root = '/fake/project', files = {} } = {}) {
+  const dirs = new Set([root])
+  for (const file of Object.keys(files)) {
+    let dir = file.slice(0, file.lastIndexOf('/'))
+    while (dir.length > root.length) {
+      dirs.add(dir)
+      dir = dir.slice(0, dir.lastIndexOf('/'))
+    }
+  }
+  const stat = async (target) => {
+    if (target.targetKey in files) return { type: 'file', size: Buffer.byteLength(files[target.targetKey]) }
+    if (dirs.has(target.targetKey)) return { type: 'directory' }
+    return undefined
+  }
+  return {
+    async resolve(path, options = {}) {
+      const key = path.startsWith('/')
+        ? path
+        : path === '.'
+          ? (options.cwd ?? root)
+          : `${options.cwd ?? root}/${path}`
+      return { targetKey: key, displayPath: key }
+    },
+    stat,
+    async listDir(target) {
+      const prefix = `${target.targetKey}/`
+      const names = new Set()
+      for (const file of Object.keys(files)) {
+        if (file.startsWith(prefix)) names.add(file.slice(prefix.length).split('/')[0])
+      }
+      for (const dir of dirs) {
+        if (dir !== target.targetKey && dir.startsWith(prefix)) names.add(dir.slice(prefix.length).split('/')[0])
+      }
+      return [...names].sort().map((name) => ({ name, type: `${prefix}${name}` in files ? 'file' : 'directory' }))
+    },
+    processPath: (target) => target.targetKey,
+    contains: (parent, child) => child.targetKey === parent.targetKey
+      || child.targetKey.startsWith(`${parent.targetKey}/`),
+    async readBytes(target, _signal, maxBytes) {
+      const content = files[target.targetKey] ?? ''
+      if (Buffer.byteLength(content) > maxBytes) throw new Error('FS_TOO_LARGE')
+      return Buffer.from(content)
+    },
+  }
 }
 
 test('角色说明复用装配配置并实时读取扩展，不启动角色或改变路由', () => {
@@ -761,13 +823,36 @@ test('signoff 节点：走完 before/base/after，子 Agent 用 acceptance 的�
 })
 
 test('条件未知时在 before 暂停，基础节点不启动；恢复后补交事实再执行', async () => {
-  const { ctx, calls, registry, runtime, skillNames } = setup()
+  // 模拟宿主没有可读的会话工作区：provider 不提供 projectKind，回退到暂停提示。
+  const { ctx, calls, registry, runtime, skillNames } = setup({ workspaceFs: false })
   mountAndroid({ registry, skillNames })
+  // validate.after 的证据专项共用同一开关；声明需求后本次验证才能完整走完。
+  const requirement = {
+    kind: 'unit-test',
+    target: { project: '/fake/project', revision: 'rev-1' },
+    sources: [{ kind: 'file', location: 'app/src/test/kotlin/SampleTest.kt', revision: 'rev-1' }],
+  }
 
-  const suspended = await runtime.tool.options.execute({ node: 'validate', task: '验证' }, fakeExec())
+  const suspended = await runtime.tool.options.execute(
+    {
+      node: 'validate', task: '验证',
+      facts: { 'android.validation.required': true, 'android.validation.requirements': [requirement] },
+    },
+    fakeExec(),
+  )
   assert.equal(suspended.kind, 'suspended')
   assert.equal(suspended.stage, 'before')
   assert.deepEqual(suspended.missing, ['projectKind'])
+  assert.deepEqual(suspended.missingDetails, [{
+    fact: 'projectKind',
+    extension: 'android.validation-context',
+    values: ['android'],
+    example: { projectKind: 'android' },
+  }])
+  const text = runtime.tool.options.output.render({}, suspended)[0].text
+  assert.ok(text.includes(
+    '缺少事实：projectKind（可选值：android；示例：{"projectKind":"android"}；要求者：android.validation-context）',
+  ))
   assert.ok(suspended.token)
   assert.equal(calls.activations.length, 0, 'base 与扩展都不应启动')
 
@@ -778,8 +863,66 @@ test('条件未知时在 before 暂停，基础节点不启动；恢复后补交
   assert.equal(resumed.kind, 'completed')
   assert.deepEqual(
     calls.activations.map((activation) => activation.label),
-    ['android.validation-context:android-context', 'satellite_node:validate'],
+    [
+      'android.validation-context:android-context',
+      'satellite_node:validate',
+      'android.validation-evidence:android-context',
+    ],
   )
+})
+
+test('普通项目普通 validate 不因缺 projectKind 暂停', async () => {
+  const { calls, registry, runtime, skillNames } = setup({ reply: '普通验证完成' })
+  mountAndroid({ registry, skillNames })
+
+  const value = await runtime.tool.options.execute({ node: 'validate', task: '普通项目验证' }, fakeExec())
+  assert.equal(value.kind, 'completed')
+  assert.equal(value.stage, undefined)
+  // provider 真实跑过并识别为普通项目；消费者据此不适用。
+  assert.deepEqual(value.extensions.map((entry) => entry.id), ['android.project-kind.validate-before'])
+  assert.equal(value.extensions[0].status, 'completed')
+  assert.deepEqual(calls.activations.map((activation) => activation.label), ['satellite_node:validate'])
+})
+
+test('Android 工作区自动识别：无需传入 projectKind 也自动执行 Android 专项', async () => {
+  const files = {
+    '/fake/project/settings.gradle.kts': 'include(":app")',
+    '/fake/project/app/build.gradle.kts': 'plugins { id("com.android.application") }',
+  }
+  const { calls, registry, runtime, skillNames } = setup({
+    reply: 'Android 验证完成',
+    workspaceFs: fakeWorkspaceFiles({ files }),
+  })
+  mountAndroid({ registry, skillNames })
+
+  const value = await runtime.tool.options.execute({ node: 'validate', task: 'Android 项目验证' }, fakeExec())
+  assert.equal(value.kind, 'completed')
+  assert.deepEqual(value.extensions.map((entry) => entry.id), [
+    'android.project-kind.validate-before',
+    'android.validation-context',
+  ])
+  assert.deepEqual(calls.activations.map((activation) => activation.label), [
+    'android.validation-context:android-context',
+    'satellite_node:validate',
+  ])
+})
+
+test('显式传入的 projectKind 优先于自动识别，不被覆盖', async () => {
+  // 工作区实际是 Android，但调用方显式声明 other：provider 不应覆盖已提供的事实。
+  const files = { '/fake/project/build.gradle': "apply plugin: 'com.android.application'" }
+  const { calls, registry, runtime, skillNames } = setup({
+    reply: '显式值验证完成',
+    workspaceFs: fakeWorkspaceFiles({ files }),
+  })
+  mountAndroid({ registry, skillNames })
+
+  const value = await runtime.tool.options.execute(
+    { node: 'validate', task: '显式平台', facts: { projectKind: 'other' } },
+    fakeExec(),
+  )
+  assert.equal(value.kind, 'completed')
+  assert.deepEqual(value.extensions ?? [], [])
+  assert.deepEqual(calls.activations.map((activation) => activation.label), ['satellite_node:validate'])
 })
 
 test('领域技能不可见时扩展不执行，也不启动基础节点', async () => {
@@ -1418,7 +1561,10 @@ test('after 扩展收到基础原始结果与已完成扩展，before 看不到�
   assert.equal(after[0].evidence.stage, 'after')
   assert.equal(after[0].evidence.base.status, 'completed')
   assert.match(JSON.stringify(after[0].evidence.base.result), /BASE-EVIDENCE-MARKER/)
-  assert.deepEqual(after[0].evidence.previousExtensions.map((entry) => entry.id), ['test.before-evidence'])
+  assert.deepEqual(after[0].evidence.previousExtensions.map((entry) => entry.id), [
+    'test.before-evidence',
+    'android.project-kind.review-after',
+  ])
   assert.equal(after[0].evidence.previousExtensions[0].status, 'completed')
   // 扩展角色的提示里确实能看到这段基础证据，而不只是代码里拿到对象。
   const afterActivation = calls.activations.find((entry) => /test\.after-evidence/.test(entry.label))
@@ -1456,7 +1602,10 @@ test('执行证据是只读快照：扩展改写不会污染基础结果或后�
   // 内层改写必须失败，最终渲染给父 Agent 的仍是原始基础正文。
   assert.match(String(value.result), /IMMUTABLE-BASE/)
   assert.doesNotMatch(String(value.result), /tampered/)
-  assert.deepEqual(value.extensions.map((entry) => entry.id), ['test.evidence-mutation'])
+  assert.deepEqual(value.extensions.map((entry) => entry.id), [
+    'android.project-kind.review-after',
+    'test.evidence-mutation',
+  ])
   assert.equal(value.extensions.some((entry) => entry.id === 'injected'), false)
 })
 
@@ -1465,7 +1614,8 @@ test('真实 Android 专项：未声明 required 时不进入普通节点', asyn
   mountAndroid({ registry, skillNames })
   const value = await runtime.tool.options.execute({ node: 'review', task: '普通审查' }, fakeExec())
   assert.equal(value.kind, 'completed')
-  assert.deepEqual(value.extensions ?? [], [])
+  // 普通项目只留下一次自动识别记录；专项本身不启动。
+  assert.deepEqual(value.extensions.map((entry) => entry.id), ['android.project-kind.review-after'])
   assert.equal(calls.activations.length, 1)
   assert.match(calls.activations[0].label, /satellite_node:review/)
 })

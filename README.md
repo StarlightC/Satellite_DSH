@@ -96,6 +96,16 @@ install_bundle <解压后的 package 目录>
 
 该行为由 `builtinExtensions.acceptanceDecision` 控制，默认开启。普通决定不能替代宿主的权限批准。
 
+`facts` 使用扁平键（点号属于键名本身，不做嵌套解析）。`projectKind` 由插件自动识别：节点运行前读取当前会话工作区的根构建文件、`settings.gradle(.kts)` 中 include 的模块与一层子目录（构建文件里的 `com.android.application`/`library`/`test`/`dynamic-feature` 插件或 `android {` 块，或 `<模块>/src/main/AndroidManifest.xml`），得到 `"android"` 或 `"other"`；不按目录名判断，也不执行 Gradle。普通调用因此不需要传 `projectKind`：Android 项目自动启用 Android 专项，其他平台不启用。
+
+显式传入的 `projectKind` 优先于自动识别，可用于手动覆盖，例如：
+
+```json
+{"node":"validate","task":"验证 Android 单元","facts":{"projectKind":"android"}}
+```
+
+若工作区不可读或识别超出有界范围，插件不提供该事实；此时 Android 专项会照常暂停并给出取值提示（`missingDetails`），例如 `缺少事实：projectKind（可选值：android；示例：{"projectKind":"android"}；要求者：android.validation-context）`。
+
 ## 方案评分与决策支持
 
 `solution` 与父会话自己提出的方案都按[方案评分参考](<node/skills/satellite-solution/references/option-scoring.md>)给出最小评分内容：必要性 N、目标方向一致性 D、复杂度适配 C、证据充分性 E（各 0–4，或以显式 U 表示未知），`T = N + D + C + E`。T 是决策支持指数与置信度计算，不是成功概率，也不宣称客观确定或经统计校准；算术可复算，评分判断不可。

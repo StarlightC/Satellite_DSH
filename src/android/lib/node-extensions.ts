@@ -14,7 +14,13 @@
  */
 
 import type { Match, Readiness, SlotExtension, SlotFacts } from '../../lib/contracts.js'
-import { PROJECT_KIND, PROJECT_KIND_FACT, ROLE } from './extension.js'
+import {
+  PROJECT_KIND,
+  PROJECT_KIND_FACT,
+  PROJECT_KIND_HINT,
+  ROLE,
+  VALIDATION_REQUIRED_FACT,
+} from './extension.js'
 
 export { ROLE } from './extension.js'
 
@@ -247,6 +253,9 @@ function createMethodExtension<T>(spec: MethodSpec<T>): SlotExtension {
       objective: spec.objective,
       condition: `${spec.requiredFact} === true 且 ${PROJECT_KIND_FACT} === '${PROJECT_KIND}'${spec.sourceFacts.length > 0 ? `，已提供 ${spec.sourceFacts.join('、')}；执行前校验输入结构` : ''}；缺少必需字段时等待补充；需角色 ${ROLE} 与技能 ${spec.skill} 可用。`,
     },
+    factHints: {
+      [PROJECT_KIND_FACT]: PROJECT_KIND_HINT,
+    },
     match(facts: SlotFacts): Match {
       // 先看自己的显式要求：未声明就不进入普通任务，避免每次调用都跑全套专项。
       if (facts.values[spec.requiredFact] !== true) return { kind: 'no' }
@@ -330,7 +339,7 @@ export function createAndroidValidationEvidence(): SlotExtension {
   return createMethodExtension<readonly EvidenceRequirement[]>({
     id: 'android.validation-evidence',
     slot: 'validate.after',
-    requiredFact: 'android.validation.required',
+    requiredFact: VALIDATION_REQUIRED_FACT,
     skill: 'android-validation-evidence',
     objective: '核对声明的领域证据来源与修订，判定齐备、失配或缺失；不伪造运行结果，不代替基础节点验收。',
     sourceFacts: ['android.validation.requirements'],

@@ -39,6 +39,7 @@ function scope() {
 
 test('专项开关不是 true 时不触发，普通任务不受影响', () => {
   const design = createAndroidDesignContext()
+  assert.equal(design.match(facts({})).kind, 'no')
   assert.equal(design.match(facts({ projectKind: 'android' })).kind, 'no')
   assert.equal(design.match(facts({ 'android.design.required': 'yes', projectKind: 'android' })).kind, 'no')
   assert.equal(design.match(facts({ 'android.design.required': false, projectKind: 'android' })).kind, 'no')
@@ -164,6 +165,16 @@ test('专项不是权限：缺少执行接口时阻塞而不是抛错', () => {
   const context = createAndroidProjectContext()
   assert.equal(context.run({ facts: facts({}) }).status, 'blocked')
   assert.equal(context.run(undefined).status, 'blocked')
+})
+
+test('每个专项声明 projectKind 的可选值与示例，缺平台时暂停文本可读', () => {
+  for (const extension of [
+    createAndroidProjectContext(), createAndroidDesignContext(), createAndroidPlatformReview(),
+    createAndroidValidationEvidence(), createAndroidAcceptanceEvidence(),
+  ]) {
+    assert.deepEqual(extension.factHints.projectKind.values, ['android'])
+    assert.deepEqual(extension.factHints.projectKind.example, { projectKind: 'android' })
+  }
 })
 
 test('每个专项声明自己的插槽与只读方法技能', () => {

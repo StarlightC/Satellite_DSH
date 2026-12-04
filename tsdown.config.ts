@@ -62,6 +62,7 @@ export default defineConfig([
   // Android 只读扩展入口
   entry('satellite/android', 'lib/android', 'src/android/index.ts', 'index.js'),
   entry('satellite/android/lib/extension', 'lib/android/lib', 'src/android/lib/extension.ts', 'extension.js'),
+  entry('satellite/android/lib/project-kind', 'lib/android/lib', 'src/android/lib/project-kind.ts', 'project-kind.js'),
   entry('satellite/android/lib/node-extensions', 'lib/android/lib', 'src/android/lib/node-extensions.ts', 'node-extensions.js'),
   entry('satellite/android/lib/execution/contracts', 'lib/android/lib/execution', 'src/android/lib/execution/contracts.ts', 'contracts.js'),
   entry('satellite/android/lib/execution/process', 'lib/android/lib/execution', 'src/android/lib/execution/process.ts', 'process.js'),

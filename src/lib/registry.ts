@@ -6,7 +6,7 @@
  */
 
 import { validateExtension } from './contracts.js'
-import type { NodeCatalog, Readiness, SlotExtension, SlotFacts } from './contracts.js'
+import type { FactExample, NodeCatalog, Readiness, SlotExtension, SlotFacts } from './contracts.js'
 
 export interface PlannedStep {
   readonly id: string
@@ -17,6 +17,34 @@ export interface BlockedExtension {
   readonly id: string
   readonly reason: string
   readonly missing?: readonly string[]
+}
+
+/** 缺口里的展示补充：`missing` 数组本身仍是事实名列表，这里只附带取值提示与要求者。 */
+export interface MissingFactDetail {
+  readonly fact: string
+  /** 要求该事实的扩展 id；同一事实有多个要求者时各记一条。 */
+  readonly extension: string
+  readonly values?: readonly string[]
+  readonly example?: FactExample
+}
+
+/**
+ * 把扩展对缺失事实的声明变成可展示的明细。
+ * 没有声明 factHints 时仍保留要求者，调用方可以据此判断该找谁补齐。
+ */
+export function missingFactDetails(
+  extension: Pick<SlotExtension, 'id' | 'factHints'>,
+  facts: readonly string[],
+): readonly MissingFactDetail[] {
+  return Object.freeze(facts.map((fact) => {
+    const hint = extension.factHints?.[fact]
+    return Object.freeze({
+      fact,
+      extension: extension.id,
+      ...(hint?.values ? { values: Object.freeze([...hint.values]) } : {}),
+      ...(hint?.example !== undefined ? { example: hint.example } : {}),
+    })
+  }))
 }
 
 export interface Conflict {
@@ -39,7 +67,12 @@ export type Resolution =
       readonly unprovided: readonly string[]
       readonly considered: readonly string[]
     }
-  | { readonly kind: 'gap'; readonly missing: readonly string[]; readonly considered: readonly string[] }
+  | {
+      readonly kind: 'gap'
+      readonly missing: readonly string[]
+      readonly missingDetails: readonly MissingFactDetail[]
+      readonly considered: readonly string[]
+    }
   | {
       readonly kind: 'blocked'
       readonly blocked: readonly BlockedExtension[]
@@ -145,12 +178,23 @@ export function createSlotRegistry(catalog: NodeCatalog): SlotRegistry {
     const applicable: SlotExtension[] = []
     const blockedList: BlockedExtension[] = []
     const unknownMissing: string[] = []
+    const knownDetails: MissingFactDetail[] = []
+    const noteMissing = (extension: SlotExtension, facts: readonly string[]): void => {
+      for (const detail of missingFactDetails(extension, facts)) {
+        if (!knownDetails.some((entry) => entry.fact === detail.fact && entry.extension === detail.extension)) {
+          knownDetails.push(detail)
+        }
+      }
+    }
+    const detailsFor = (facts: readonly string[]): readonly MissingFactDetail[] =>
+      Object.freeze(facts.flatMap((fact) => knownDetails.filter((detail) => detail.fact === fact)))
 
     for (const extension of candidates) {
       const matched = evaluateMatch(extension, facts)
       if (matched.kind === 'no') continue
       if (matched.kind === 'unknown') {
         for (const fact of matched.missing) if (!unknownMissing.includes(fact)) unknownMissing.push(fact)
+        noteMissing(extension, matched.missing)
         continue
       }
       const readiness = evaluateReadiness(extension, view)
@@ -173,7 +217,12 @@ export function createSlotRegistry(catalog: NodeCatalog): SlotRegistry {
     const suppliedByRun = unknownMissing.filter((fact) => provable.has(fact))
     const unprovided = unknownMissing.filter((fact) => !provable.has(fact))
     if (unknownMissing.length > 0 && suppliedByRun.length === 0) {
-      return { kind: 'gap', missing: Object.freeze([...unknownMissing]), considered }
+      return {
+        kind: 'gap',
+        missing: Object.freeze([...unknownMissing]),
+        missingDetails: detailsFor(unknownMissing),
+        considered,
+      }
     }
     if (applicable.length === 0) return { kind: 'empty', considered }
 
@@ -222,13 +271,15 @@ export function createSlotRegistry(catalog: NodeCatalog): SlotRegistry {
         )
         if (providers.length === 0) {
           missingProviders.add(fact)
+          noteMissing(extension, [fact])
           continue
         }
         for (const provider of providers) edges.get(provider.id)?.add(extension.id)
       }
     }
     if (missingProviders.size > 0) {
-      return { kind: 'gap', missing: Object.freeze([...missingProviders].sort()), considered }
+      const missing = Object.freeze([...missingProviders].sort())
+      return { kind: 'gap', missing, missingDetails: detailsFor(missing), considered }
     }
 
     const ordered = topological(applicable, edges)

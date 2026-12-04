@@ -45,11 +45,20 @@ test('三态：全不适用返回 empty，unknown 返回缺口而不是不适用
   assert.equal(registry.resolve(SLOT, { values: {} }, {}).kind, 'empty')
 
   registry.register(
-    extension('b.unknown', SLOT, { match: () => unknownMatch(['projectKind']) }),
+    extension('b.unknown', SLOT, {
+      match: () => unknownMatch(['projectKind']),
+      factHints: { projectKind: { values: ['android'], example: { projectKind: 'android' } } },
+    }),
   )
   const resolution = registry.resolve(SLOT, { values: {} }, {})
   assert.equal(resolution.kind, 'gap')
   assert.deepEqual([...resolution.missing], ['projectKind'])
+  assert.deepEqual(resolution.missingDetails, [{
+    fact: 'projectKind',
+    extension: 'b.unknown',
+    values: ['android'],
+    example: { projectKind: 'android' },
+  }])
 })
 
 test('适用但能力缺失返回 blocked，不静默跳过', () => {
@@ -120,10 +129,18 @@ test('同一 exclusiveGroup 出现多项时冲突，项目策略未选前不执�
 
 test('必需事实无人提供时是缺口，不执行部分流程', () => {
   const { registry } = setup()
-  registry.register(extension('a.one', SLOT, { requires: ['missing.fact'] }))
+  registry.register(extension('a.one', SLOT, {
+    requires: ['missing.fact'],
+    factHints: { 'missing.fact': { values: ['one', 'two'] } },
+  }))
   const resolution = registry.resolve(SLOT, { values: {} }, {})
   assert.equal(resolution.kind, 'gap')
   assert.deepEqual([...resolution.missing], ['missing.fact'])
+  assert.deepEqual(resolution.missingDetails, [{
+    fact: 'missing.fact',
+    extension: 'a.one',
+    values: ['one', 'two'],
+  }])
 })
 
 test('撤销后定义消失，快照不被后续注册影响', () => {

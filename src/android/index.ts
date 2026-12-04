@@ -14,6 +14,7 @@ import { loadSkill, resourceDirFrom } from '../lib/skills.js'
 import type { BundledSkill } from '../lib/skills.js'
 import { createAndroidValidationContext } from './lib/extension.js'
 import { ANDROID_SKILL_NAMES, createAndroidNodeExtensions } from './lib/node-extensions.js'
+import { createAndroidProjectKindProviders } from './lib/project-kind.js'
 import { createSlotRegistration } from './lib/registration.js'
 import {
   DEFAULT_OPERATION_TIMEOUT_MS, DEFAULT_OUTPUT_MAX_BYTES, registerAndroidExecutionTools,
@@ -155,10 +156,15 @@ export function apply(ctx: Context, config?: unknown): void {
   const scoped = ctx as unknown as AndroidContext
   const slots = scoped.satelliteSlots
   // 只读专项扩展共享同一只读角色，按各自声明的插槽与 required 开关触发；
+  // projectKind provider 先按会话工作区识别平台，registry 再重算消费者。
   // 静态上下文扩展保持原有三态行为，不在本单元改动。
   const registration = createSlotRegistration({
     slots,
-    extensions: [createAndroidValidationContext(), ...createAndroidNodeExtensions()],
+    extensions: [
+      ...createAndroidProjectKindProviders(),
+      createAndroidValidationContext(),
+      ...createAndroidNodeExtensions(),
+    ],
   })
 
   scoped.effect(() => {

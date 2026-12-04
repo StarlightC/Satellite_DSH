@@ -77,17 +77,22 @@ test('插槽尚未声明时不注册扩展，声明后由服务回调补齐', ()
   assert.deepEqual(registry.snapshot(), [], '未声明插槽时不应注册')
 
   ctx.satelliteSlots.defineNode('validate', { version: 1 })
-  // validate 声明了 before 与 after 两个插槽，两个对应扩展各自跟随注册；
+  // validate 声明了 before 与 after 两个插槽，provider 与对应专项各自跟随注册；
   // 是否真的适用由调用时的 match 决定。
-  assert.deepEqual(calls.registered, ['android.validation-context', 'android.validation-evidence'])
-  assert.equal(registry.snapshot().length, 2)
+  assert.deepEqual(calls.registered, [
+    'android.project-kind.validate-before',
+    'android.project-kind.validate-after',
+    'android.validation-context',
+    'android.validation-evidence',
+  ])
+  assert.equal(registry.snapshot().length, 4)
 })
 
 test('插槽已存在时 apply 立即注册，不依赖声明顺序', () => {
   const { ctx, catalog, registry } = setup()
   catalog.defineNode('validate', { version: 1 })
   apply(ctx)
-  assert.equal(registry.snapshot().length, 2)
+  assert.equal(registry.snapshot().length, 4)
 })
 
 test('本包技能由自己在 apply 中注册', () => {
@@ -156,12 +161,19 @@ test('每个专项扩展跟随自己的插槽声明，未被声明的插槽不�
     ctx.satelliteSlots.defineNode(slot, { version: 1 })
   }
   assert.deepEqual(calls.registered, [
-    // 注册顺序跟随插槽声明顺序：context → solution → validate → review → signoff。
+    // 注册顺序跟随插槽声明顺序：context → solution → validate → review → signoff；
+    // 每个插槽的 projectKind provider 先于该插槽的领域扩展注册。
+    'android.project-kind.context-before',
     'android.project-context',
+    'android.project-kind.solution-before',
     'android.design-context',
+    'android.project-kind.validate-before',
+    'android.project-kind.validate-after',
     'android.validation-context',
     'android.validation-evidence',
+    'android.project-kind.review-after',
     'android.platform-review',
+    'android.project-kind.signoff-before',
     'android.acceptance-evidence',
   ])
 })
@@ -185,12 +197,15 @@ test('单个技能缺失只影响该专项，领域行其余扩展仍然注册',
     if (deps.includes('skills')) callback({ skills: { register() { return () => {} } }, effect(fn) { fn() } })
   } })
   ctx.satelliteSlots.defineNode('review', { version: 1 })
-  assert.deepEqual(registry.snapshot().map((entry) => entry.id), ['android.platform-review'])
+  assert.deepEqual(registry.snapshot().map((entry) => entry.id), [
+    'android.platform-review',
+    'android.project-kind.review-after',
+  ])
 })
 
 test('没有技能表时扩展仍注册，技能不可见在调用时阻塞', () => {
   const { ctx, registry } = setup()
   apply({ ...ctx, inject: () => {} })
   ctx.satelliteSlots.defineNode('validate', { version: 1 })
-  assert.equal(registry.snapshot().length, 2)
+  assert.equal(registry.snapshot().length, 4)
 })

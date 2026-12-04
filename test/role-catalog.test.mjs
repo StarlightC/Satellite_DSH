@@ -138,12 +138,24 @@ test('Android 六个真实挂载与多位置触发说明均来自已注册定义
     assert.equal(extension.role.name, 'android-context')
     assert.equal(binding.objective, extension.role.objective)
     const values = required ? { [required]: true } : {}
+    // 缺 projectKind 一律等待（provider 会先尝试自动识别），不当作不适用。
     assert.deepEqual(extension.match({ values }), { kind: 'unknown', missing: ['projectKind'] })
     assert.equal(extension.match({ values: { ...values, projectKind: 'ios' } }).kind, 'no')
     if (required) assert.equal(extension.match({ values: { projectKind: 'android', [required]: 'true' } }).kind, 'no')
     if (required && source) assert.deepEqual(extension.match({ values: { ...values, projectKind: 'android' } }), { kind: 'unknown', missing: [source] })
     if (!required) assert.equal(extension.match({ values: { projectKind: 'android', 'validation.context': '' } }).kind, 'no')
   }
+  const validationContext = extensions.find((entry) => entry.id === 'android.validation-context')
+  assert.equal(validationContext.match({ values: { projectKind: 'android' } }).kind, 'yes')
+  assert.equal(
+    validationContext.match({ values: { 'android.validation.required': true, projectKind: 'android' } }).kind,
+    'yes',
+    'Android 项目自动执行，不依赖验证证据专项的开关',
+  )
+  assert.equal(
+    validationContext.match({ values: { projectKind: 'android', 'validation.context': '' } }).kind,
+    'no',
+  )
   noUndefined(android)
 })
 

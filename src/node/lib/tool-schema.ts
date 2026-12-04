@@ -119,6 +119,7 @@ export const PARAMETERS_SCHEMA = Object.freeze({
     description:
       '本次任务已有的语义事实（例如 projectKind），只作为方法判断，不是授权凭证。' +
       '事实名是扁平键，点号是键名的一部分，不解析嵌套对象。' +
+      'projectKind 表示项目平台，由插件读取当前会话工作区自动识别，调用方通常不需要传；显式传入可覆盖识别结果（显式值优先）：Android 项目通常为 "android"（示例：{"projectKind":"android"}），插件自动识别结果为 "android" 或 "other"。识别失败时 Android 专项会暂停并在提示里要求补充。' +
       '例如 {"acceptance.required":true}（作为 facts 的值）：默认启用的处理决定扩展会在 after 阶段暂停；' +
       '用返回的 token 作为 resume 并提交 decision 继续，base 不重跑。' +
       '嵌套写法 {"acceptance":{"required":true}} 不会触发该暂停。',
@@ -138,6 +139,20 @@ export const OUTPUT_SCHEMA = Object.freeze({
     stage: { type: 'string', description: '暂停发生在 before 还是 after' },
     reason: { type: 'string' },
     missing: { type: 'array', items: { type: 'string' } },
+    missingDetails: {
+      type: 'array',
+      description: '暂停时每个缺失事实的可选取值、示例与要求者扩展；不改变 missing 数组本身',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          fact: { type: 'string', required: true },
+          extension: { type: 'string', required: true },
+          values: { type: 'array', items: { type: 'string' } },
+          example: { type: 'json' },
+        },
+      },
+    },
     conflicts: { type: 'array', items: { type: 'string' } },
     blocked: { type: 'array', items: { type: 'string' } },
     ran: { type: 'array', items: { type: 'string' } },

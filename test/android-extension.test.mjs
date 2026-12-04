@@ -1,7 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { createAndroidValidationContext, CONTEXT_FACT, ROLE, SKILL } from '../lib/android/lib/extension.js'
+import {
+  createAndroidValidationContext,
+  CONTEXT_FACT,
+  ROLE,
+  SKILL,
+} from '../lib/android/lib/extension.js'
 
 test('平台事实未知时返回 unknown，不当作不适用', () => {
   const extension = createAndroidValidationContext()
@@ -18,6 +23,12 @@ test('非 Android 项目不适用，已有有效事实不重复执行', () => {
     'no',
   )
   assert.equal(extension.match({ values: { projectKind: 'android' } }).kind, 'yes')
+})
+
+test('声明 projectKind 的可选值与示例，供暂停文本展示', () => {
+  const extension = createAndroidValidationContext()
+  assert.deepEqual(extension.factHints.projectKind.values, ['android'])
+  assert.deepEqual(extension.factHints.projectKind.example, { projectKind: 'android' })
 })
 
 test('就绪判定委托给调用作用域的能力检查，不自行判断授权', () => {

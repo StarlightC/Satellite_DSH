@@ -5,7 +5,7 @@
  * view / execution 对象提供，扩展只声明它需要什么。
  */
 
-import type { Match, Readiness, SlotExtension, SlotFacts } from '../../lib/contracts.js'
+import type { FactHint, Match, Readiness, SlotExtension, SlotFacts } from '../../lib/contracts.js'
 
 export const EXTENSION_ID = 'android.validation-context'
 export const SLOT = 'validate.before'
@@ -17,6 +17,13 @@ export const SKILL = 'android-validation-context'
 export const OBJECTIVE = '确认当前模块、变体和相关测试入口；不启动设备或运行测试。'
 export const PROJECT_KIND_FACT = 'projectKind'
 export const PROJECT_KIND = 'android'
+/** Android 验证证据专项的显式开关；本扩展的触发不依赖它。 */
+export const VALIDATION_REQUIRED_FACT = 'android.validation.required'
+/** 暂停时给调用方看的 projectKind 取值提示。 */
+export const PROJECT_KIND_HINT: FactHint = Object.freeze({
+  values: Object.freeze([PROJECT_KIND]),
+  example: Object.freeze({ [PROJECT_KIND_FACT]: PROJECT_KIND }),
+})
 
 /** 调用作用域提供的能力检查接口（由节点工具注入）。 */
 interface CapabilityScope {
@@ -38,6 +45,9 @@ export function createAndroidValidationContext(): SlotExtension {
       skill: SKILL,
       objective: OBJECTIVE,
       condition: `${PROJECT_KIND_FACT} === '${PROJECT_KIND}' 且 ${CONTEXT_FACT} 未提供；缺少 ${PROJECT_KIND_FACT} 时等待补充；需角色 ${ROLE} 与技能 ${SKILL} 可用。`,
+    },
+    factHints: {
+      [PROJECT_KIND_FACT]: PROJECT_KIND_HINT,
     },
     // Raw evidence travels in the node's extension results, not as a fabricated provides fact.
     match(facts: SlotFacts): Match {

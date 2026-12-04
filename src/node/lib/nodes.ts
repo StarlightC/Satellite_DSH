@@ -9,7 +9,8 @@
 import { isDeepStrictEqual } from 'node:util'
 
 import type { ExtensionEvidence, SlotExtension, SlotFacts } from '../../lib/contracts.js'
-import type { BlockedExtension, Conflict, Resolution } from '../../lib/registry.js'
+import type { BlockedExtension, Conflict, MissingFactDetail, Resolution } from '../../lib/registry.js'
+import { missingFactDetails } from '../../lib/registry.js'
 import type { NodeRoleSelection } from './config.js'
 
 /** 原始扩展结果，不充当角色报告或程序事实。 */
@@ -145,7 +146,7 @@ export interface BaseOutcome {
 
 /**
  * 一次节点调用的结果。不同 `kind` 携带不同字段：
- * `suspended` 带 token/stage/reason（可选 missing/conflicts/blocked），
+ * `suspended` 带 token/stage/reason（可选 missing/missingDetails/conflicts/blocked），
  * `completed` / `failed` 带 beforeRan/afterRan/facts，`blocked` 只带 reason。
  */
 export interface NodeRunResult {
@@ -154,6 +155,8 @@ export interface NodeRunResult {
   readonly token?: string
   readonly stage?: 'before' | 'after'
   readonly missing?: readonly string[]
+  /** 缺口明细：可选值、示例与要求者；`missing` 仍是不可变的事实名列表。 */
+  readonly missingDetails?: readonly MissingFactDetail[]
   readonly conflicts?: readonly Conflict[]
   readonly blocked?: readonly BlockedExtension[]
   readonly ran?: readonly string[]
@@ -295,7 +298,17 @@ async function runSlot(params: RunNodeParams, record: NodeCallRecord, slotName: 
     if (!step) return { status: 'failed', reason: 'resolver returned no executable step' }
     // requires is an execution precondition, not merely a sorting edge.
     const missing = (step.extension.requires ?? []).filter((name) => !Object.hasOwn(facts.values, name))
-    if (missing.length) return { status: 'needs_decision', resolution: { kind: 'gap', missing, considered: resolution.considered } }
+    if (missing.length) {
+      return {
+        status: 'needs_decision',
+        resolution: {
+          kind: 'gap',
+          missing,
+          missingDetails: missingFactDetails(step.extension, missing),
+          considered: resolution.considered,
+        },
+      }
+    }
     if (signal?.aborted) return { status: 'cancelled' }
     if (!definitionsUnchanged(slots, record)) return { status: 'changed', reason: 'extension definitions changed before execution' }
     let outcome: ExtensionOutcome
@@ -375,6 +388,7 @@ export async function runNode(params: RunNodeParams): Promise<NodeRunResult> {
       token: record.token, stage, ...evidence(),
       reason: result.reason ?? resolution?.kind ?? result.outcome?.status ?? 'needs_decision',
       ...(resolution && 'missing' in resolution ? { missing: resolution.missing } : {}),
+      ...(resolution && 'missingDetails' in resolution ? { missingDetails: resolution.missingDetails } : {}),
       ...(resolution && 'conflicts' in resolution ? { conflicts: resolution.conflicts } : {}),
       ...(resolution && 'blocked' in resolution ? { blocked: resolution.blocked } : {}),
       ran: record.extensions.filter((item) => item.slot === `${nodeId}.${stage}`).map((item) => item.id),

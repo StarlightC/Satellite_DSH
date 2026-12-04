@@ -39,6 +39,28 @@ export interface SlotFacts {
   readonly values: Readonly<Record<string, unknown>>
 }
 
+/**
+ * 可直接序列化的 JSON 值；暂停文本与作者 DSL 的 `json` 类型共用这一形状。
+ */
+export type FactExample =
+  | null
+  | boolean
+  | number
+  | string
+  | FactExample[]
+  | { [key: string]: FactExample }
+
+/**
+ * 缺失事实的展示提示：只用于把暂停原因写清楚，不参与 match/ready 判定，
+ * 也不产生事实。扩展声明它，registry 在缺口结果里原样带出要求者。
+ */
+export interface FactHint {
+  /** 该事实的可选取值；只在有固定取值词表时声明。 */
+  readonly values?: readonly string[]
+  /** 可直接作为 `facts` 参数提交的 JSON 示例；应包含该事实键。 */
+  readonly example?: FactExample
+}
+
 /** 角色目录说明；只投影已注册挂载，不参与 match/ready 或权限判定。 */
 export interface SlotRoleMetadata {
   readonly name: string
@@ -63,6 +85,8 @@ export interface SlotExtension {
   readonly requires?: readonly string[]
   /** 声明输出；不因声明就成为事实 */
   readonly provides?: readonly string[]
+  /** 可选：缺失这些事实时给调用方看的取值提示。 */
+  readonly factHints?: Readonly<Record<string, FactHint>>
   /** 同一职责只能选一项时声明 */
   readonly exclusiveGroup?: string
   match(facts: SlotFacts): Match
@@ -201,6 +225,24 @@ export function validateExtension(extension: SlotExtension, catalog: NodeCatalog
       throw new TypeError(`extension ${id}: ${list} must be an array of non-empty strings`)
     }
   }
+  if (extension.factHints !== undefined) {
+    if (!extension.factHints || typeof extension.factHints !== 'object' || Array.isArray(extension.factHints)) {
+      throw new TypeError(`extension ${id}: factHints must be an object`)
+    }
+    for (const [fact, hint] of Object.entries(extension.factHints)) {
+      if (fact.length === 0) throw new TypeError(`extension ${id}: factHints keys must be non-empty strings`)
+      if (!hint || typeof hint !== 'object' || Array.isArray(hint)) {
+        throw new TypeError(`extension ${id}: factHints.${fact} must be an object`)
+      }
+      if (hint.values !== undefined) {
+        const values = hint.values
+        if (!Array.isArray(values) || values.length === 0
+          || values.some((entry) => typeof entry !== 'string' || entry.length === 0)) {
+          throw new TypeError(`extension ${id}: factHints.${fact}.values must be a non-empty array of non-empty strings`)
+        }
+      }
+    }
+  }
   if (extension.exclusiveGroup !== undefined && typeof extension.exclusiveGroup !== 'string') {
     throw new TypeError(`extension ${id}: exclusiveGroup must be a string`)
   }
@@ -219,6 +261,13 @@ export function validateExtension(extension: SlotExtension, catalog: NodeCatalog
   return Object.freeze({
     ...extension,
     ...(extension.role ? { role: Object.freeze({ ...extension.role }) } : {}),
+    ...(extension.factHints
+      ? {
+          factHints: Object.freeze(Object.fromEntries(
+            Object.entries(extension.factHints).map(([fact, hint]) => [fact, Object.freeze({ ...hint })]),
+          )),
+        }
+      : {}),
     requires: Object.freeze([...(extension.requires ?? [])]),
     provides: Object.freeze([...(extension.provides ?? [])]),
   })

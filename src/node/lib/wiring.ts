@@ -8,8 +8,8 @@ import { randomUUID } from 'node:crypto'
 
 import type { defineTool, ToolGuard, ToolExecution } from '@deepseek-ai/dsh-tools'
 
-import type { SlotExtension, SlotFacts } from '../../lib/contracts.js'
-import type { Resolution } from '../../lib/registry.js'
+import type { FactExample, SlotExtension, SlotFacts } from '../../lib/contracts.js'
+import type { MissingFactDetail, Resolution } from '../../lib/registry.js'
 import type { BundledSkill } from '../../lib/skills.js'
 import { loadSkill } from '../../lib/skills.js'
 import {
@@ -399,6 +399,63 @@ export interface CreateNodeRuntimeOptions {
   readonly resourceDir: string
 }
 
+/** 输出里的缺口明细；与 `OUTPUT_SCHEMA` 的 `missingDetails` 一致，值必须可序列化。 */
+export interface MissingFactDetailValue {
+  fact: string
+  extension: string
+  values?: string[]
+  example?: FactExample
+}
+
+/**
+ * 扩展可见的只读工作区读取面：只暴露定位、列目录与有界读取，不暴露写入。
+ * 由节点工具按调用方会话注入；缺它时扩展必须不提供事实，不能猜。
+ */
+export interface ExtensionWorkspaceFileSystem {
+  resolve(path: string, options?: { cwd?: string; signal?: AbortSignal }): Promise<unknown>
+  stat(target: unknown, signal?: AbortSignal): Promise<{ type: string; size?: number } | undefined>
+  listDir(target: unknown, signal?: AbortSignal): Promise<readonly { name: string; type: string }[]>
+  processPath(target: unknown): string
+  readBytes(target: unknown, signal: AbortSignal | undefined, maxBytes: number): Promise<Uint8Array>
+  contains(parent: unknown, child: unknown): boolean
+}
+
+/** 扩展执行时可见的会话工作区；`root` 是本次调用解析出的绝对目录。 */
+export interface ExtensionWorkspace {
+  readonly root: string
+  readonly fs: ExtensionWorkspaceFileSystem
+}
+
+/** 只绑定读取方法；服务对象本身不交给扩展，避免隐式获得写入面。 */
+function readOnlyWorkspace(root: string, candidate: unknown): ExtensionWorkspace | undefined {
+  if (!candidate || typeof candidate !== 'object') return undefined
+  const fs = candidate as Record<string, unknown>
+  const methods = ['resolve', 'stat', 'listDir', 'processPath', 'readBytes', 'contains'] as const
+  if (!methods.every((name) => typeof fs[name] === 'function')) return undefined
+  const service = candidate as ExtensionWorkspaceFileSystem
+  return Object.freeze({
+    root,
+    fs: Object.freeze({
+      resolve: service.resolve.bind(service),
+      stat: service.stat.bind(service),
+      listDir: service.listDir.bind(service),
+      processPath: service.processPath.bind(service),
+      readBytes: service.readBytes.bind(service),
+      contains: service.contains.bind(service),
+    }),
+  })
+}
+
+/**
+ * 优先读调用方 Agent 作用域的文件系统；没有该作用域时才用本行上下文。
+ * 有作用域但缺 fs 时不回落到别的作用域，避免读到不同执行世界。
+ */
+function extensionFileSystem(ctx: NodeRuntimeContext, agent: RuntimeAgent): unknown {
+  const scope = (agent as unknown as { readonly ctx?: { get?(name: string): unknown } }).ctx
+  if (scope && typeof scope.get === 'function') return scope.get('fs')
+  return ctx.get('fs')
+}
+
 /** `satellite_node` 的规范输出值；与 `OUTPUT_SCHEMA` 推导出的形状一致。 */
 export interface NodeToolValue {
   kind: string
@@ -407,6 +464,8 @@ export interface NodeToolValue {
   stage?: string
   reason?: string
   missing?: string[]
+  /** 缺口明细：可选值、示例与要求者；`missing` 本身保持事实名列表。 */
+  missingDetails?: MissingFactDetailValue[]
   conflicts?: string[]
   blocked?: string[]
   ran?: string[]
@@ -469,6 +528,14 @@ function toToolValue(result: NodeRunResult, nodeId: string): NodeToolValue {
   if (result.stage) value.stage = result.stage
   if (result.reason) value.reason = result.reason
   if (result.missing) value.missing = [...result.missing]
+  if (result.missingDetails) {
+    value.missingDetails = result.missingDetails.map((detail) => ({
+      fact: detail.fact,
+      extension: detail.extension,
+      ...(detail.values ? { values: [...detail.values] } : {}),
+      ...(detail.example !== undefined ? { example: detail.example } : {}),
+    }))
+  }
   if (result.conflicts) value.conflicts = result.conflicts.map((conflict) => conflict.detail ?? conflict.kind)
   if (result.blocked) value.blocked = result.blocked.map((item) => `${item.id}: ${item.reason}`)
   if (result.ran) value.ran = [...result.ran]
@@ -518,6 +585,31 @@ function formatParentAction(audit: ParentActionAudit): string {
   return lines.join('\n')
 }
 
+/**
+ * Render one missing fact with the hint its requiring extensions declared.
+ * `missing` stays the machine-readable fact list; this only adds the readable suffix.
+ */
+function formatMissingFact(fact: string, details: readonly MissingFactDetail[] | undefined): string {
+  const forFact = (details ?? []).filter((detail) => detail.fact === fact)
+  if (forFact.length === 0) return fact
+  const values = [...new Set(forFact.flatMap((detail) => detail.values ?? []))]
+  const example = forFact.find((detail) => detail.example !== undefined)?.example
+  const extensions = [...new Set(forFact.map((detail) => detail.extension))]
+  const notes: string[] = []
+  if (values.length > 0) notes.push(`可选值：${values.join('、')}`)
+  if (example !== undefined) {
+    let rendered: string
+    try {
+      rendered = JSON.stringify(example) ?? String(example)
+    } catch {
+      rendered = String(example)
+    }
+    notes.push(`示例：${rendered}`)
+  }
+  notes.push(`要求者：${extensions.join('、')}`)
+  return `${fact}（${notes.join('；')}）`
+}
+
 function renderOutcome(value: NodeToolValue): string {
   const sandboxLine = value.sandbox?.length ? `沙箱：${value.sandbox.join('、')}` : undefined
   const head = `节点 ${value.node}：${value.kind}`
@@ -539,7 +631,9 @@ function renderOutcome(value: NodeToolValue): string {
   ]
   if (value.kind === 'suspended') {
     const parts = [`${head}（${value.stage ?? '?'} 阶段暂停，原因：${value.reason ?? '待处理'}）`]
-    if (value.missing?.length) parts.push(`缺少事实：${value.missing.join('、')}`)
+    if (value.missing?.length) {
+      parts.push(`缺少事实：${value.missing.map((fact) => formatMissingFact(fact, value.missingDetails)).join('、')}`)
+    }
     if (value.conflicts?.length) parts.push(`冲突：${value.conflicts.join('；')}`)
     if (value.blocked?.length) parts.push(`不可执行：${value.blocked.join('；')}`)
     if (sandboxLine) parts.push(sandboxLine)
@@ -1270,6 +1364,13 @@ export function createNodeRuntime(options: CreateNodeRuntimeOptions): NodeRuntim
         }),
       }
 
+      // 扩展只拿到只读工作区读取面与本次调用的取消信号；能力缺失时不给，由扩展不提供事实。
+      const callerWorkspace = ctx.get('workingDirectory') as WorkingDirectoryService | undefined
+      const callerCwd = callerWorkspace ? await callerWorkspace.ensure(caller, exec.signal) : undefined
+      const workspace = callerCwd !== undefined
+        ? readOnlyWorkspace(callerCwd, extensionFileSystem(ctx, caller))
+        : undefined
+
       // 本次调用施加过的沙箱模式，逐角色一行；随结果如实输出（见 formatSandboxReport）。
       const sandboxLines: string[] = []
       const recordSandbox = (label: string, report: SandboxReport): void => {
@@ -1353,6 +1454,8 @@ export function createNodeRuntime(options: CreateNodeRuntimeOptions): NodeRuntim
           facts: scope.facts,
           slot: scope.slot,
           ...(scope.evidence !== undefined ? { evidence: scope.evidence } : {}),
+          signal: exec.signal,
+          ...(workspace !== undefined ? { workspace } : {}),
           /**
            * 扩展给出的方法技能只改变本次子会话的技能；
            * 角色权限、模型与工具限制仍来自用户配置。
@@ -1408,8 +1511,6 @@ export function createNodeRuntime(options: CreateNodeRuntimeOptions): NodeRuntim
         }
       }
 
-      const callerWorkspace = ctx.get('workingDirectory') as WorkingDirectoryService | undefined
-      const callerCwd = callerWorkspace ? await callerWorkspace.ensure(caller, exec.signal) : undefined
       const availableSkills = await readAvailableSkills(caller, callerCwd)
       /** Stable across the initial call and every resume of the same node call. */
       let callToken: string | undefined

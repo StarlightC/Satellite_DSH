@@ -37,7 +37,10 @@ const okBase = () => ({ status: 'completed', result: { ran: true } })
 
 test('before 未解决时 base 不启动', async () => {
   const { registry, store } = setup()
-  registry.register(extension('a.gap', 'validate.before', { match: () => unknownMatch(['projectKind']) }))
+  registry.register(extension('a.gap', 'validate.before', {
+    match: () => unknownMatch(['projectKind']),
+    factHints: { projectKind: { values: ['android'], example: { projectKind: 'android' } } },
+  }))
   let baseCalls = 0
   const result = await runNode({
     slots: registry,
@@ -55,6 +58,12 @@ test('before 未解决时 base 不启动', async () => {
   assert.equal(result.kind, 'suspended')
   assert.equal(result.stage, 'before')
   assert.deepEqual([...result.missing], ['projectKind'])
+  assert.deepEqual(result.missingDetails, [{
+    fact: 'projectKind',
+    extension: 'a.gap',
+    values: ['android'],
+    example: { projectKind: 'android' },
+  }])
   assert.ok(result.token)
 })
 

@@ -4,6 +4,8 @@
  * 两条路径分开，不能互相冒充：
  * - **静态 inspect**：只读工作区内的构建文件，给出"线索"（来源 static-text，`verified: false`），
  *   不启动任何进程，也不声称 Gradle 任务真实存在。
+ * - **项目平台识别**：静态、有界地读取根/模块构建文件与 Manifest，只回答 `android` / `other`，
+ *   不运行 Gradle；读不到或超界时不给结论。
  * - **动态 discover-build**：经真实批准调用用户配置的 Android CLI，
  *   把报告解析成模块/变体/产物事实；版本仅记录，执行能力由报告形状验证。
  *
@@ -308,6 +310,155 @@ export async function inspectStaticProject(params: {
     provenance: 'static-text',
     verified: false,
   })
+}
+
+/* ------------------------------------------------- 项目平台识别（有界、只读） */
+
+/** 项目平台识别结果；`other` 表示已完成有界检查、确定不是 Android。 */
+export type ProjectKind = 'android' | 'other'
+
+export const PROJECT_KIND_ANDROID: ProjectKind = 'android'
+export const PROJECT_KIND_OTHER: ProjectKind = 'other'
+
+/** 识别预算；超出任何一项都返回 undefined（不提供事实），不猜平台。 */
+export const PROJECT_KIND_LIMITS = Object.freeze({
+  /** 最多读取的构建文件数。 */
+  buildFiles: 50,
+  /** 单个构建文件的最大字节数。 */
+  buildFileBytes: 256 * 1024,
+  /** settings 中 include 的模块数上限。 */
+  includeModules: 50,
+  /** 最多检查 Manifest 的根层目录数。 */
+  candidateDirs: 50,
+})
+
+/** 识别需要的只读文件系统面；与 inspectStaticProject 共用同一 adapter 形状。 */
+export interface ProjectKindFileSystem {
+  resolve(path: string, options?: { cwd?: string; signal?: AbortSignal }): Promise<unknown>
+  stat(target: unknown, signal?: AbortSignal): Promise<{ type: string; size?: number } | undefined>
+  listDir(target: unknown, signal?: AbortSignal): Promise<readonly { name: string; type: string }[]>
+  processPath(target: unknown): string
+  readBytes(target: unknown, signal: AbortSignal | undefined, maxBytes: number): Promise<Uint8Array>
+  contains(parent: unknown, child: unknown): boolean
+}
+
+const ANDROID_PLUGIN_ID = /com\.android\.(?:application|library|test|dynamic-feature)/u
+const ANDROID_BLOCK = /\bandroid\s*\{/u
+
+function looksLikeAndroidBuild(text: string): boolean {
+  return ANDROID_PLUGIN_ID.test(text) || ANDROID_BLOCK.test(text)
+}
+
+/** 从 `include ':app', ':feature:login'` / `include(":app")` 提取模块相对路径。 */
+function includedModules(settings: string): readonly string[] {
+  const modules: string[] = []
+  const collect = (body: string): void => {
+    for (const literal of body.matchAll(/['"]([^'"]+)['"]/gu)) {
+      const path = (literal[1] ?? '').trim()
+      if (!path.startsWith(':')) continue
+      const relative = path.slice(1).split(':').join('/')
+      if (relative.length > 0) modules.push(relative)
+    }
+  }
+  for (const match of settings.matchAll(/\binclude\s*\(([\s\S]*?)\)/gu)) collect(match[1] ?? '')
+  for (const line of settings.split('\n')) {
+    const match = /^\s*include\b(?!\s*\()(.*)$/u.exec(line)
+    if (match) collect(match[1] ?? '')
+  }
+  return modules
+}
+
+/**
+ * 有界识别会话工作区的项目平台：读取根构建文件、settings include 的模块与一层子目录，
+ * 不运行 Gradle、不按目录名猜测。读取失败或超出预算时返回 undefined。
+ */
+export async function detectProjectKind(params: {
+  readonly projectRoot: string
+  readonly fs: ProjectKindFileSystem
+  readonly signal: AbortSignal
+}): Promise<ProjectKind | undefined> {
+  const { projectRoot, fs, signal } = params
+  try {
+    const staticFacts = await inspectStaticProject({ projectRoot, fs, signal })
+    // 截断或读取失败时无法确定“不是 Android”，不能提供事实。
+    if (staticFacts.truncated || staticFacts.diagnostics.length > 0) return undefined
+
+    const resolveIn = (relative: string) => fs.resolve(relative, { cwd: projectRoot, signal })
+    const rootTarget = await resolveIn('.')
+    const withinRoot = (target: unknown): boolean => {
+      try { return fs.contains(rootTarget, target) } catch { return false }
+    }
+    // 读不到、不是普通文件或超界都按“无法确定”处理；由外层统一返回 undefined。
+    const readBuildFile = async (path: string): Promise<string> => {
+      const target = await fs.resolve(path, { cwd: projectRoot, signal })
+      if (!withinRoot(target)) throw new Error(`build file is outside the workspace: ${path}`)
+      const info = await fs.stat(target, signal)
+      if (!info || info.type !== 'file') throw new Error(`build file is unreadable: ${path}`)
+      if (info.size !== undefined && info.size > PROJECT_KIND_LIMITS.buildFileBytes) {
+        throw new Error(`build file exceeds ${PROJECT_KIND_LIMITS.buildFileBytes} bytes: ${path}`)
+      }
+      return new TextDecoder().decode(await fs.readBytes(target, signal, PROJECT_KIND_LIMITS.buildFileBytes))
+    }
+
+    const settingsFiles = staticFacts.leads.filter((lead) => lead.kind === 'settings')
+    const buildFiles = staticFacts.leads.filter((lead) => lead.kind !== 'settings').map((lead) => lead.path)
+    const modulePaths = new Set<string>()
+    for (const lead of settingsFiles) {
+      const text = await readBuildFile(lead.path)
+      if (looksLikeAndroidBuild(text)) return PROJECT_KIND_ANDROID
+      for (const module of includedModules(text)) {
+        // include 路径若越出工作区，就不做任何额外读取，也不把结论说成确定。
+        if (module.split('/').some((part) => part.length === 0 || part === '.' || part === '..')) return undefined
+        modulePaths.add(module)
+      }
+    }
+    if (modulePaths.size > PROJECT_KIND_LIMITS.includeModules) return undefined
+
+    // settings 可以 include 一层扫描之外的嵌套模块，逐个检查其构建文件。
+    const seen = new Set(buildFiles)
+    for (const module of modulePaths) {
+      for (const name of ['build.gradle.kts', 'build.gradle']) {
+        const target = await resolveIn(`${module}/${name}`)
+        if (!withinRoot(target)) return undefined
+        const info = await fs.stat(target, signal)
+        if (!info) continue
+        if (info.type !== 'file') continue
+        const path = fs.processPath(target)
+        if (!seen.has(path)) {
+          seen.add(path)
+          buildFiles.push(path)
+        }
+        break
+      }
+    }
+    if (buildFiles.length > PROJECT_KIND_LIMITS.buildFiles) return undefined
+    for (const path of buildFiles) {
+      if (looksLikeAndroidBuild(await readBuildFile(path))) return PROJECT_KIND_ANDROID
+    }
+
+    // `*/src/main/AndroidManifest.xml`：根、一层子目录与 settings include 的模块。
+    const candidates = new Set<string>([''])
+    const entries = await fs.listDir(rootTarget, signal)
+    let directories = 0
+    for (const entry of entries) {
+      if (entry.type !== 'directory') continue
+      if (entry.name.startsWith('.') || entry.name === 'build' || entry.name === 'node_modules') continue
+      directories += 1
+      if (directories > PROJECT_KIND_LIMITS.candidateDirs) return undefined
+      candidates.add(entry.name)
+    }
+    for (const module of modulePaths) candidates.add(module)
+    for (const directory of candidates) {
+      const relative = directory.length === 0 ? 'src/main/AndroidManifest.xml' : `${directory}/src/main/AndroidManifest.xml`
+      const target = await resolveIn(relative)
+      if (!withinRoot(target)) return undefined
+      const info = await fs.stat(target, signal)
+      if (info?.type === 'file') return PROJECT_KIND_ANDROID
+    }
+    return PROJECT_KIND_OTHER
+  } catch {
+    return undefined
+  }
 }
 
 /** 动态事实的摘要：批准前后逐字段比较用。 */
