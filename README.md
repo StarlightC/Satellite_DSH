@@ -263,7 +263,7 @@ routes:
 
 ### 专项技能（按需）
 
-Android 组件共加载 12 个方法技能。**5 个**是既有只读扩展使用的方法技能，由**6 条**扩展绑定触发；其中 `validate.before` 与 `context.before` 共用 `android-validation-context`，因此不是 6 个独立技能。另 **7 个**是本次新增的按需专项技能，不新增角色、插槽或扩展绑定，供现有调查、方案、实施、审查、验证与验收节点在任务需要时显式调用。
+Android 组件共加载 13 个方法技能。**5 个**是既有只读扩展使用的方法技能，由**6 条**扩展绑定触发；其中 `validate.before` 与 `context.before` 共用 `android-validation-context`，因此不是 6 个独立技能。另 **8 个**是按需专项技能，不新增角色、插槽或扩展绑定，供现有调查、方案、实施、审查、验证与验收节点在任务需要时显式调用。
 
 | 触发位置 | 既有只读扩展 | 方法技能 |
 | --- | --- | --- |
@@ -285,6 +285,7 @@ Android 组件共加载 12 个方法技能。**5 个**是既有只读扩展使�
 | `android-compose-state-effects` | 本地状态、状态提升、屏幕 seam、effect 生命周期与一次性事件 | 审查不虚构 owner；焦点导航不在本技能范围 |
 | `android-compose-ui-testing` | Compose UI 测试选层、语义断言、交互态和截图证据 | 不执行测试或 Gradle；写了测试不等于已通过 |
 | `android-performance-analysis` | 已有 Perfetto trace 的完整性检查、triage、PerfettoSQL、线程状态预算与依赖链归因 | 只分析已有 trace；不录制、不下载工具、不起子代理 |
+| `android-compose-adaptive` | 窗口尺寸断点、导航栏/轨切换、list-detail 与辅助窗格、自适应列表/网格、配置变化状态、折叠 posture 与键鼠输入 | 实验 API 需用户同意；未渲染或未上机的形态只报未验证 |
 
 这些技能是方法指导：调查和审查默认只读，实施只在当前授权单元内修改，执行与测量归对应验证节点；**无授权不执行**构建、设备、外部脚本或发布，风险静态推断不得写成实测结论。
 

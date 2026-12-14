@@ -398,4 +398,5 @@ export const ANDROID_SKILL_NAMES: readonly string[] = Object.freeze([
   'android-compose-state-effects',
   'android-compose-ui-testing',
   'android-performance-analysis',
+  'android-compose-adaptive',
 ])

@@ -13,6 +13,7 @@ const ANDROID_DIR = resourceDirFrom(ANDROID_ENTRY, 'android')
 const SKILLS_ROOT = join(ANDROID_DIR, 'skills')
 const ANDROID_SHA = '4ebabf2b0fd6c04b7150023c8b612f80592a6226'
 const CHRIS_SHA = '6c30c500c36a1827c8fde75415dd7a31394bc02c'
+const ADAPTIVE_SHA = '3b5552aefa4cdf0fe5996a002ff4dea7f0e14fe9'
 
 // Independent expectation: do not derive this from the implementation list.
 const EXISTING_SKILLS = [
@@ -30,6 +31,7 @@ const NEW_SKILLS = [
   'android-compose-state-effects',
   'android-compose-ui-testing',
   'android-performance-analysis',
+  'android-compose-adaptive',
 ]
 const ALL_SKILLS = [...EXISTING_SKILLS, ...NEW_SKILLS]
 const SOURCE_BY_SKILL = new Map([
@@ -40,6 +42,7 @@ const SOURCE_BY_SKILL = new Map([
   ['android-compose-state-effects', [CHRIS_SHA]],
   ['android-compose-ui-testing', [CHRIS_SHA]],
   ['android-performance-analysis', [ANDROID_SHA]],
+  ['android-compose-adaptive', [ADAPTIVE_SHA]],
 ])
 
 function setup() {
@@ -77,9 +80,9 @@ function codeBlocks(file) {
   return [...readFileSync(file, 'utf8').matchAll(/```[a-zA-Z]*\n([\s\S]*?)```/g)].map((match) => match[1])
 }
 
-test('12 个 Android 技能按既有 5 项、新增 7 项的真实顺序注册', () => {
+test('13 个 Android 技能按既有 5 项、新增 8 项的真实顺序注册', () => {
   assert.deepEqual([...ANDROID_SKILL_NAMES], ALL_SKILLS)
-  assert.equal(new Set(ANDROID_SKILL_NAMES).size, 12)
+  assert.equal(new Set(ANDROID_SKILL_NAMES).size, 13)
   assert.deepEqual(setup().map((skill) => skill.name), ALL_SKILLS)
 })
 
@@ -169,7 +172,7 @@ test('共享 Apache-2.0 全文与第三方来源表可追溯，且不虚构 NOTI
   assert.match(license, /Version 2\.0, January 2004/)
 
   const sources = readFileSync(join(SKILLS_ROOT, 'THIRD_PARTY_SOURCES.md'), 'utf8')
-  for (const sha of [ANDROID_SHA, CHRIS_SHA]) assert.ok(sources.includes(sha), `来源表缺少 SHA ${sha}`)
+  for (const sha of [ANDROID_SHA, CHRIS_SHA, ADAPTIVE_SHA]) assert.ok(sources.includes(sha), `来源表缺少 SHA ${sha}`)
   assert.match(sources, /github\.com\/android\/skills/)
   assert.match(sources, /github\.com\/chrisbanes\/skills/)
   assert.match(sources, /Apache-2\.0/)

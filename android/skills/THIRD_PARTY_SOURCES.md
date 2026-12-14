@@ -9,7 +9,8 @@ leading/trailing whitespace differences. Every derived Markdown file also
 carries its own source, full commit SHA and modification notice near the top so
 it stays traceable without this table.
 
-Both upstream repositories were fetched at the pinned commits below. Neither
+Both upstream repositories were fetched at the pinned commits below
+(`android/skills` at two commits). No pinned
 repository root contains a `NOTICE` file; this project does not invent one.
 The inspected upstream files do not carry per-file copyright headers, so
 ownership is attributed from verified repository metadata rather than an
@@ -20,6 +21,7 @@ inferred notice.
 | Source | Full commit SHA | License | Attribution verified from | Root NOTICE |
 | --- | --- | --- | --- | --- |
 | [android/skills](https://github.com/android/skills) | `4ebabf2b0fd6c04b7150023c8b612f80592a6226` | Apache-2.0 (`LICENSE.txt`) | `.claude-plugin/plugin.json` author `Google / Android`; README describes Google's official Android skills repository | None (root listing checked) |
+| [android/skills](https://github.com/android/skills) (adaptive) | `3b5552aefa4cdf0fe5996a002ff4dea7f0e14fe9` | Apache-2.0 (`LICENSE.txt`, SHA-256 identical to the pin above) | Same repository; upstream `SKILL.md` metadata author `Google LLC` | None (root listing checked) |
 | [chrisbanes/skills](https://github.com/chrisbanes/skills) | `6c30c500c36a1827c8fde75415dd7a31394bc02c` | Apache-2.0 (`LICENSE`) | Repository owner `chrisbanes` (Chris Banes); README and license declaration | None (root listing checked) |
 
 ## Derived skills and upstream paths
@@ -33,6 +35,7 @@ inferred notice.
 | `android-compose-state-effects` | `skills/compose-state-and-effects/SKILL.md`; `skills/compose-state-and-effects/references/local-state.md`; `skills/compose-state-and-effects/references/state-hoisting.md`; `skills/compose-state-and-effects/references/side-effects.md` | Rewritten; upstream `compose-performance` and `compose-focus-navigation` routes replaced with links that exist in this project or omitted; focus navigation is explicitly out of scope. |
 | `android-compose-ui-testing` | `skills/compose-ui-testing-patterns/SKILL.md`; `skills/compose-ui-testing-patterns/references/interaction-state.md` | Rewritten; focus-navigation cross-link removed rather than left dangling; screenshot and determinism caveats retained; no test runner or Gradle invocation. |
 | `android-performance-analysis` | `profilers/android-profiler/SKILL.md`; `profilers/android-profiler/analysis/workflows/perfetto-trace-analysis/perfetto_trace_analysis.md`; `profilers/android-profiler/analysis/workflows/perfetto-sql/perfetto_sql.md` (routing entry only); `profilers/android-profiler/references/perfetto/sql.md` (body of `references/perfetto-sql.md`); `profilers/android-profiler/analysis/workflows/perfetto-trace-analysis/references/triage.md`; `profilers/android-profiler/analysis/workflows/perfetto-trace-analysis/references/per_candidate_analysis.md`; `profilers/android-profiler/analysis/workflows/perfetto-trace-analysis/references/hints/hints_cpu.md`; `profilers/android-profiler/analysis/workflows/perfetto-trace-analysis/references/hints/hints_graphics.md`; `profilers/android-profiler/analysis/workflows/perfetto-trace-analysis/references/hints/hints_memory.md`; `profilers/android-profiler/analysis/workflows/perfetto-trace-analysis/references/hints/hints_io.md`; `profilers/android-profiler/analysis/workflows/perfetto-trace-analysis/references/hints/hints_ipc.md`; `profilers/android-profiler/analysis/workflows/perfetto-trace-analysis/references/hints/hints_power.md` | Recording, orchestrator, environment setup, binary download and sub-agent fan-out removed. Only Perfetto analysis knowledge, SQL guidance, triage and evidence rules remain; the caller supplies the trace and query capability. |
+| `android-compose-adaptive` | `jetpack-compose/adaptive/SKILL.md`; `jetpack-compose/adaptive/references/letterboxing.md`; `jetpack-compose/adaptive/references/foldable-tabletop.md`; `jetpack-compose/adaptive/references/keyboard_shortcuts.md`; `jetpack-compose/adaptive/references/tooltips.md`; `jetpack-compose/adaptive/references/custom_cursors.md`; `jetpack-compose/adaptive/references/android/develop/ui/compose/layouts/adaptive/mediaquery/index.md`; `jetpack-compose/adaptive/references/android/develop/ui/compose/layouts/adaptive/grid/index.md`; `jetpack-compose/adaptive/references/android/guide/navigation/navigation-3/recipes/material-listdetail.md`; `jetpack-compose/adaptive/references/android/guide/navigation/navigation-3/save-state.md` (all at `3b5552aefa4cdf0fe5996a002ff4dea7f0e14fe9`) | Condensed into decision rules across three references; stable `WindowSizeClass` fallback, experimental-API agreement, Navigation 2 mismatch, evidence-per-form-factor and false-positive guards added; ExoPlayer sample reduced to rules; screenshot-tool setup, FlexBox docs and build/test execution steps omitted. |
 
 A path marked *routing entry only* is an upstream workflow entry point that the
 derived text follows; the rewritten body of the matching reference comes from the
@@ -47,7 +50,7 @@ SHA above.
   [LICENSE-APACHE-2.0.txt](LICENSE-APACHE-2.0.txt).
 - Each modified file carries a prominent notice that it was changed by
   Satellite DSH, with the upstream repository and full SHA.
-- No upstream `NOTICE` existed at either pinned commit, so no third-party
+- No upstream `NOTICE` existed at any pinned commit, so no third-party
   notice text is reproduced or fabricated.
 - Upstream trademarks and project names remain the property of their owners;
   they are used only to describe origin.
