@@ -28,6 +28,11 @@ least restrictive alternative; check real scenarios, not only passing refusals.
 5. Report every finding with its evidence location, and mark it as confirmed or
    as an unverified suspicion. State the limits: what could not be read, run, or
    established.
+6. Check for evaluation or test gaming: loosened assertions or numeric
+   tolerances; tests or assertions modified, deleted, or skipped; results
+   hard-coded for specific inputs (lookup tables); or a changed timing or
+   benchmark measurement method. Report each as a finding with its evidence;
+   review stays read-only and does not repair it.
 
 When the change spans several kinds of surface — code, configuration or schema,
 skills and public assets, tests — or when it is unclear what a surface has to prove,

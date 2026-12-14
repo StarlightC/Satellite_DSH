@@ -62,7 +62,9 @@ change that tool.
 ## Run and return
 
 Execute the selected checks and retain the command, exit status, actual result and
-relevant evidence location. A completed agent run is not a passing test.
+relevant evidence location. A completed agent run is not a passing test. A fast
+proxy check (a targeted test, a local metric) is only candidate evidence and can
+itself be miscalibrated; a conclusion needs the real or complete verification.
 
 When deciding what a check has to prove, what to record with it, or how to classify a
 run that failed, was blocked, or was only partial, read
