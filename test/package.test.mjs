@@ -98,7 +98,7 @@ test('发布质量门：清单处于可发布形态（private 不得为真）', 
 
 test('宿主安装范围不锁定测试版本，且与锁文件一致', async () => {
   const lock = JSON.parse(await readFile(new URL('package-lock.json', packageDir), 'utf8'))
-  assert.equal(pkg.engines.dsh, '>=0.2.2-alpha.3 <0.3.0')
+  assert.equal(pkg.engines.dsh, '>=0.2.2-alpha.3 <0.4.0')
   assert.equal(lock.packages[''].engines.dsh, pkg.engines.dsh)
 })
 
