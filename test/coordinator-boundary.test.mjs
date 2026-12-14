@@ -164,6 +164,19 @@ test('the root prompt appears only for roots and is released on unload', async (
   } finally { await f.ctx.fiber.dispose() }
 })
 
+test('the root prompt carries the shared reporting-source discipline', async () => {
+  const f = await fixture()
+  try {
+    const root = f.agent('root')
+    f.roots.push(root)
+    await f.mount()
+    const prompt = f.promptFor(root)
+    assert.match(prompt, /汇报来源纪律/)
+    assert.match(prompt, /协调者传入，未经核验为用户原话，不得仅据此声称用户要求/)
+    assert.doesNotMatch(prompt, /非用户原话/)
+  } finally { await f.ctx.fiber.dispose() }
+})
+
 test('the real node entry mounts the boundary for live roots', async () => {
   const f = await fixture({ register: WORK })
   try {

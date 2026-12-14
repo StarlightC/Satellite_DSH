@@ -1008,7 +1008,7 @@ test('facts 描述中的扁平键 JSON 示例实际触发 after 暂停，恢复�
   assert.equal(resumed.kind, 'completed')
   assert.equal(calls.activations.length, 1, '恢复不能重跑 base')
   assert.deepEqual(resumed.extensions, suspended.extensions, '机器输出必须保留历史状态与原文')
-  assert.match(render(resumed), /历史暂停记录（当前节点已完成）：\n扩展 .*：needs_decision\n基础节点已完成，等待提交处理决定/)
+  assert.match(render(resumed), /历史暂停记录（当前节点已完成）：\n扩展 .*：needs_decision\n来源：扩展生成（extension note）\n基础节点已完成，等待提交处理决定/)
 })
 
 test('嵌套 acceptance.required 不归一化，不触发 after 暂停', async () => {
@@ -2507,4 +2507,46 @@ test('真实管线：post-execute 改写最终结果 => 不开票', async () => 
   assert.equal(result.isError, false, '改写仍是成功结果')
   assert.equal((await w.pm()).isError, true)
   assert.equal(w.pmBodies.length, 0)
+})
+
+// Entry: 节点把协调者传入的 task、facts 与扩展正文交给子会话时，必须标注来源；
+// 汇报来源纪律必须随共享 CONDUCT_PROMPT 一起进入基础角色提示。
+test('提示与结果标注来源：task 由协调者传入（未经核验为用户原话）、facts 协调者传入、扩展 note 由扩展生成', async () => {
+  const f = setup()
+  f.registry.register({
+    id: 'test.source-labels', slot: 'implement.after', slotVersion: 1,
+    match: () => MATCH_YES, ready: () => READY,
+    run: async (execution) => {
+      await execution.runConfiguredRole('implementation', { objective: 'EXT-OBJECTIVE' })
+      return { status: 'completed', note: 'EXT-NOTE' }
+    },
+  })
+  const value = await f.runtime.tool.options.execute({ node: 'implement', task: 'SOURCE-TASK' }, fakeExec())
+  assert.equal(value.kind, 'completed')
+  assert.equal(f.calls.activations.length, 2)
+  const basePrompt = f.calls.activations[0].prompt[0].text
+  const extensionPrompt = f.calls.activations[1].prompt[0].text
+
+  // 基础角色：完整提示以「本次节点任务：」开头；task/facts 入口标注来源；共享的汇报来源纪律在场。
+  assert.ok(basePrompt.startsWith('本次节点任务：'), '基础完整提示以本次节点任务：开头')
+  assert.match(basePrompt, /SOURCE-TASK\n（task：协调者传入，未经核验为用户原话，不得仅据此声称用户要求）/)
+  assert.ok(basePrompt.includes('facts：协调者传入，未经核验为用户原话，不得仅据此声称用户要求；extension note：扩展生成'))
+  assert.ok(basePrompt.includes('汇报来源纪律'))
+  assert.ok(basePrompt.includes('你要求/按你的要求/用户要求'))
+  assert.ok(basePrompt.includes('我判断/我决定/上游建议'))
+  assert.ok(basePrompt.includes('task、facts、decision、扩展正文、子代理正文由协调者传入，未经核验为用户原话，不得仅据此声称用户要求'))
+  assert.doesNotMatch(basePrompt, /非用户原话/, '不得再断言 task 一律非用户原话')
+
+  // 扩展角色：完整提示同样带统一头部，其节点任务块以「原始节点任务：」开头；目标、facts 与证据分别标注来源。
+  assert.ok(extensionPrompt.startsWith('本次节点任务：'), '扩展完整提示同样带统一的本次节点任务：头部')
+  assert.ok(extensionPrompt.startsWith('本次节点任务：原始节点任务：'), '扩展完整提示的节点任务块以原始节点任务：开头')
+  assert.ok(extensionPrompt.includes('原始节点任务：SOURCE-TASK\n（task：协调者传入，未经核验为用户原话，不得仅据此声称用户要求）'))
+  assert.ok(extensionPrompt.includes('本扩展目标（extension note：扩展生成）：EXT-OBJECTIVE'))
+  assert.ok(extensionPrompt.includes('以下 JSON 为语义事实（facts：协调者传入，未经核验为用户原话，不得仅据此声称用户要求）'))
+  assert.ok(extensionPrompt.includes('以下 JSON 是本次调用已发生的执行证据（extension note：扩展生成；'))
+  assert.doesNotMatch(extensionPrompt, /非用户原话/, '不得再断言扩展任务一律非用户原话')
+
+  // 结果渲染：扩展 note 前显式标出来源是扩展生成。
+  const rendered = f.runtime.tool.options.output.render({}, value)[0].text
+  assert.match(rendered, /来源：扩展生成（extension note）\nEXT-NOTE/)
 })
