@@ -37,6 +37,7 @@ async function fixture(t) {
     },
   })
   await ctx.plugin(ToolRuntime)
+  await ctx.plugin(await import('@deepseek-ai/dsh-tool-registry-native'))
   for (const name of [...methods, ...denied]) ctx.tools.register(simple(name))
   const parent = await realpath(tmpdir()), root = await mkdtemp(join(parent, 'satellite-vc-runtime-'))
   assert.equal(await realpath(root), root)

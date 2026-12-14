@@ -1,3 +1,4 @@
+import { satisfies } from 'semver'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
@@ -72,7 +73,7 @@ test('发布质量门：不声明 dependencies，@deepseek-ai/* 走 peer 区间 
   assert.equal(pkg.dependencies, undefined, '@deepseek-ai/* 由 Host 提供，不另装依赖树')
   const peers = Object.keys(pkg.peerDependencies ?? {}).filter((name) => name.startsWith('@deepseek-ai/'))
   // Test-only native packages (never imported by lib/src) are dev-only by design.
-  const TEST_ONLY = ['@deepseek-ai/dsh-tool-executor-ptc']
+  const TEST_ONLY = ['@deepseek-ai/dsh-tool-registry-ptc', '@deepseek-ai/dsh-tool-registry-native']
   const devs = Object.keys(pkg.devDependencies ?? {}).filter((name) => name.startsWith('@deepseek-ai/') && !TEST_ONLY.includes(name))
   for (const name of TEST_ONLY) {
     for (const file of readdirSync(join(ROOT, 'src'), { recursive: true }).filter((f) => String(f).endsWith('.ts'))) {
@@ -98,7 +99,16 @@ test('发布质量门：清单处于可发布形态（private 不得为真）', 
 
 test('宿主安装范围不锁定测试版本，且与锁文件一致', async () => {
   const lock = JSON.parse(await readFile(new URL('package-lock.json', packageDir), 'utf8'))
-  assert.equal(pkg.engines.dsh, '>=0.2.2-alpha.3 <0.4.0')
+  const { engines, peerDependencies, devDependencies } = pkg
+  for (const version of ['0.2.2-alpha.3', '0.2.2-rc.1', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0', '0.3.1']) {
+    assert.ok(satisfies(version, engines.dsh), version)
+  }
+  assert.equal(satisfies('0.4.0', engines.dsh), false)
+  for (const [name, range] of Object.entries(peerDependencies)) {
+    if (name.startsWith('@deepseek-ai/dsh-')) assert.equal(range, engines.dsh)
+    if (name.startsWith('@deepseek-ai/')) assert.ok(satisfies(devDependencies[name], range), name)
+    assert.equal(lock.packages[''].peerDependencies[name], range)
+  }
   assert.equal(lock.packages[''].engines.dsh, pkg.engines.dsh)
 })
 

@@ -17,7 +17,7 @@
  *   `satellite_node` call. No model-supplied value can create or address a binding.
  * - A proposal is published as a *pending* ticket only when the node runtime reports
  *   the node fully completed (base `completed`, parent signal not aborted) and the
- *   parent still resolves (`get` and `executable`) the same target definition it
+ *   parent still resolves the same target definition it
  *   resolved at request time. A pending ticket is never claimable: the runtime opens it only after the
  *   host's frozen final `tools/result` for that exact `satellite_node` execution is a
  *   success whose canonical value still carries this exact ticket (`confirm`); any
@@ -70,6 +70,7 @@ type ToolsScope = {
     readonly callId?: string
   }) => string | undefined): () => void
   get?(name: string, scope?: unknown): unknown
+  setRoot?: unknown
   executable?(name: string, scope?: unknown): unknown
 }
 interface ScopeLike { get(name: string): unknown; effect?(fn: () => void | (() => void)): unknown }
@@ -401,7 +402,7 @@ export function createParentGrantBroker(options: ParentGrantOptions): ParentGran
   const clock = options.now ?? (() => Date.now())
   const rootTools = options.root.get('tools') as ToolsScope | undefined
   const available = rootTools !== undefined && typeof rootTools.get === 'function'
-    && typeof rootTools.executable === 'function'
+    && (typeof rootTools.executable === 'function' || typeof rootTools.setRoot === 'function')
   const members = new Map<object, Member>()
   const proposals = new Map<string, Proposal>()
   /** Call tokens whose suspension was confirmed by its final result. */
@@ -411,15 +412,16 @@ export function createParentGrantBroker(options: ParentGrantOptions): ParentGran
   let released = false
   let sequence = 0
 
-  /**
-   * The parent's visible AND unconditionally executable definition, only when both
-   * views are the same object (a `when`-conditional registration is not executable
-   * outside a model step, so it stays unavailable).
-   */
+  /** Resolve the same direct tool the parent can invoke outside a model step. */
   function parentToolOf(parent: ParentScopeAgent, name: string): unknown {
     const visible = rootTools?.get?.(name, parent)
     if (visible === undefined) return undefined
-    return rootTools?.executable?.(name, parent) === visible ? visible : undefined
+    // DSH 0.3 resolves direct calls through the selected root. Legacy hosts
+    // have a second executable view which must agree with the visible entry.
+    if (typeof rootTools?.executable === 'function') {
+      return rootTools.executable(name, parent) === visible ? visible : undefined
+    }
+    return typeof rootTools?.setRoot === 'function' ? visible : undefined
   }
 
   /** Role, mode and definition still hold for this source snapshot (no business rules). */
@@ -561,13 +563,13 @@ export function createParentGrantBroker(options: ParentGrantOptions): ParentGran
   const issuer = {
     unavailableReason(childMode?: unknown, parentMode?: unknown): string | undefined {
       if (released) return '节点行已卸载'
-      if (!available) return '宿主缺少原生工具注册表（tools.get/tools.executable）'
+      if (!available) return '宿主缺少原生工具注册表（tools.get + setRoot 或 executable）'
       if (childMode !== undefined || parentMode !== undefined) return modeDenial(childMode, parentMode)
       return undefined
     },
     bind(spec: ParentRequestSpec): () => void {
       if (released) throw new Error('父请求 broker 已卸载')
-      if (!available) throw new Error('父请求需要原生工具注册表（tools.get/tools.executable），当前宿主缺少该接口')
+      if (!available) throw new Error('父请求需要原生工具注册表（tools.get + setRoot 或 executable），当前宿主缺少该接口')
       if (typeof spec.nodeId !== 'string' || spec.nodeId.length === 0) throw new Error('父请求缺少 nodeId')
       if (typeof spec.parentMode !== 'function') throw new Error('父请求绑定缺少父权限读取')
       const modeReason = modeDenial(spec.childMode, spec.parentMode())

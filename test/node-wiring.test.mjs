@@ -87,6 +87,7 @@ function setup({
   config,
   withSandbox = true,
   external = false,
+  continuable,
   beforeCreate,
   // Runs after agent/created + subagent/start, before the receipt returns.
   afterCreate,
@@ -210,6 +211,7 @@ function setup({
       if (name === 'subagents' && withSubagents) {
         return {
           getProvider: () => ({
+            continuable,
             ...(external ? {} : { prepareContinuable: async () => ({}) }),
             capabilities: { agentOptions: true, persona: true, toolFilter: true, depthLimit: true, outputSchema: true },
           }),
@@ -306,7 +308,7 @@ function setup({
       get: (name, scope) => (scope && typeof scope === 'object' && scope.tools instanceof Map
         ? scope.tools.get(name) ?? realHost.tools.get(name)
         : realHost.tools.get(name, scope)),
-      executable: (name, scope) => realHost.tools.executable(name, scope),
+      setRoot: realHost.tools.setRoot,
     }
   }
   if (withSandbox) {
@@ -1365,6 +1367,15 @@ test('原生 setup 在 session/created 后播种父权限，agent/created 必须
   assert.equal(calls.executed[0].mode, 'read-only')
 })
 
+test('DSH 0.3 仅接受显式支持 continuable 的本地后端，false 优先于旧接口', async () => {
+  for (const continuable of [true, false]) {
+    const { calls, runtime } = setup({ external: continuable, continuable })
+    const value = await runtime.tool.options.execute({ node: 'review', task: '审查' }, fakeExec())
+    assert.equal(value.kind, continuable ? 'completed' : 'failed')
+    assert.equal(calls.activations.length, continuable ? 1 : 0)
+  }
+})
+
 test('外部后端没有等效权限契约时启动前拒绝', async () => {
   const { calls, runtime } = setup({ external: true })
   const value = await runtime.tool.options.execute({ node: 'review', task: '审查' }, fakeExec())
@@ -2354,6 +2365,7 @@ async function realWorld({ configure, childRun = stageReal } = {}) {
   const host = new Context()
   host.provide('systemPrompt', { tools: () => () => {}, getSectionOrder: () => 800, section: () => () => {} })
   await host.plugin(ToolRuntime)
+  await host.plugin(await import('@deepseek-ai/dsh-tool-registry-native'))
   const pmBodies = []
   host.tools.register(defineTool({
     name: 'plugin_manager',
@@ -2370,7 +2382,7 @@ async function realWorld({ configure, childRun = stageReal } = {}) {
     return claim.kind === 'allow' ? undefined : (claim.reason ?? 'closed set')
   })
   configure?.(host)
-  const pipeline = new ToolExecutionPipeline(host)
+  const pipeline = new ToolExecutionPipeline(host, host.tools)
   const parent = fakeExec(`root-real-${Math.random()}`).agent
   let sequence = 0
   const run = async (name, args, signal = new AbortController().signal) => {

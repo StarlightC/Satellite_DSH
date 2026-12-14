@@ -20,14 +20,6 @@
     provider: deepseek-official
     model: deepseek-v4-pro
 
-- id: agent-loop
-  config:
-    agents:
-      - id: main
-        provider: deepseek-official
-        model: deepseek-v4-pro
-        cwd: !!js process.cwd()
-
 # Persistence keeps the base row's production root `dshHomePath('sessions')`
 # (the temporary DSH_HOME, outside the Git repo the test uses as cwd); only
 # the physical encoding is overridden so the test can read the JSONL logs.

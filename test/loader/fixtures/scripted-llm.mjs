@@ -27,7 +27,7 @@ function describe(options) {
     ...(message.role === 'tool' && message.name ? { name: message.name } : {}),
   }))
   const system = [options.system ?? '', ...messages.filter((m) => m.role === 'system').map((m) => m.text)].join('\n')
-  const firstUser = messages.find((m) => m.role === 'user')?.text ?? ''
+  const firstUser = (messages.find((m) => m.role === 'user')?.text ?? '').replace(/^Agent lead sent a message: /, '')
   const kind = options.purpose !== undefined
     ? 'aux'
     : firstUser.startsWith('本次节点任务：') || firstUser.startsWith('原始节点任务：') ? 'child' : 'main'

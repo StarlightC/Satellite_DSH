@@ -1,5 +1,5 @@
-// Boot the real DSH 0.2.2-alpha.3 headless profile composition from the
-// target DSH source checkout (default ../deepseek-harness at 8bd0733, read
+// Boot the real DSH headless profile composition from the
+// target DSH source checkout (default ../deepseek-harness, read
 // only; override with DSH_SOURCE) through the public @deepseek-ai/dsh-app-boot
 // Loader path. The Satellite bundle is installed into an isolated temporary
 // profile the way a profile install projects it: the packed files under
@@ -7,6 +7,7 @@
 // installation's own copies, so Cordis and every DSH service is one instance.
 // Adapted from DSH's repository-only loader-smoke
 // `tests/fixtures/production-profile.ts`.
+import semver from 'semver'
 import { execFileSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -105,8 +106,12 @@ export async function bootSatellite(world) {
   const rootConfig = join(world.profileDir, 'cordis.yml')
   writeFileSync(rootConfig, '[]\n')
   const overlay = loadOverlayPatches(BIN, OVERLAY)
+  // DSH 0.3 removed agent-loop.agents. Use the public registry after boot.
+  const legacy = semver.lt(JSON.parse(readFileSync(INSTALL_ANCHOR, 'utf8')).version, '0.3.0-0')
+  const agentOptions = { provider: 'deepseek-official', model: 'deepseek-v4-pro' }
+  if (legacy) overlay.push({ id: 'agent-loop', config: { agents: [{ id: 'main', ...agentOptions, cwd: world.repo }] } })
   const resolution = await createRuntimeResolution({ installAnchor: INSTALL_ANCHOR, profile, home: world.home })
-  return boot(BIN, rootConfig, [...profile.layers.flatMap((layer) => layer.patches), ...overlay], async (ctx) => {
+  const runtime = await boot(BIN, rootConfig, [...profile.layers.flatMap((layer) => layer.patches), ...overlay], async (ctx) => {
     ctx.provide('profileContext', {
       name: 'satellite-test', dir: profile.dir, patchPath: profile.patchPath, installAnchor: INSTALL_ANCHOR,
       cwd: world.repo, home: world.home,
@@ -115,4 +120,8 @@ export async function bootSatellite(world) {
     })
     await ctx.plugin(PluginPackages, { resolution })
   })
+  if (!legacy) {
+    await runtime.get('agents').create({ sessionId: 'main', meta: { cwd: world.repo }, agentOptions })
+  }
+  return runtime
 }

@@ -60,7 +60,7 @@ const RUN_CODE = 'run_code'
  * only direct `run_code`, while the coordinator boundary and version-control reject
  * nested/script execution.
  */
-export const PTC_UNSUPPORTED = 'Satellite：当前作用域选择了 PTC 工具执行器（run_code），Satellite 协调者与角色只支持 native 执行器；请改用挂载 @deepseek-ai/dsh-tool-executor-native 的 preset（例如默认 preset）后重试'
+export const PTC_UNSUPPORTED = 'Satellite：当前作用域选择了 PTC 工具执行器（run_code），Satellite 协调者与角色只支持 native 执行器；请改用 native preset（DSH 0.3 使用 tool-registry-native，0.2 使用 tool-executor-native）后重试'
 
 const COORDINATOR_PROMPT = 'Satellite 主会话只编排协调与基础汇总：具体调查、检索、读写、执行、审查和验证通过 satellite_node 执行（暂停节点用 token 恢复），不用 subagent、subagent_fork、workflow 或 send_message 代替。'
 
@@ -196,6 +196,7 @@ export interface SubagentCapabilities {
 
 export interface SubagentProvider {
   readonly capabilities?: SubagentCapabilities
+  readonly continuable?: boolean
   readonly prepareContinuable?: (...args: never[]) => unknown
 }
 
@@ -673,8 +674,7 @@ export interface NodeRuntime {
 }
 
 /**
- * Required host capabilities, validated against DSH source 8bd0733 (labelled
- * 0.2.2-alpha.3). That source is a test baseline, not an exclusive host identity.
+ * Check the capabilities shared by the supported DSH 0.2 and 0.3 builds.
  * The installation range does not prove API compatibility: some builds with the
  * same version label lack `rootOf` and use request-wrapped activation. Check the
  * required methods before registration; never guess an older request shape.
@@ -691,7 +691,7 @@ export function missingHostContracts(ctx: { get(name: string): unknown; tools?: 
   if (typeof subagents?.getProvider !== 'function') missing.push('subagents.getProvider')
   if (typeof (ctx.tools as { guard?: unknown } | undefined)?.guard !== 'function') missing.push('tools.guard')
   // The parent-request broker resolves the parent's exact target definition through
-  // `tools.get` (and optional `tools.executable`); without them nothing is bound.
+  // `tools.get` (selected root on 0.3, with `tools.executable` on 0.2); without them nothing is bound.
   if (typeof (ctx.tools as { get?: unknown } | undefined)?.get !== 'function') missing.push('tools.get')
   if (typeof ctx.on !== 'function') missing.push('ctx.on(agent/created)')
   return missing
@@ -1070,7 +1070,7 @@ export function createNodeRuntime(options: CreateNodeRuntimeOptions): NodeRuntim
     const capabilities: SubagentCapabilities = provider.capabilities ?? {}
 
     if (role.cwd !== undefined) return { ok: false, error: UNSUPPORTED_ROLE_CWD }
-    if (typeof provider.prepareContinuable !== 'function') {
+    if (provider.continuable === undefined ? typeof provider.prepareContinuable !== 'function' : provider.continuable !== true) {
       return { ok: false, error: `后端 ${providerName} 不支持可验证的本地权限边界，拒绝启动` }
     }
     const policy = ctx.get('sandboxPolicy') as SandboxPolicyApi | undefined

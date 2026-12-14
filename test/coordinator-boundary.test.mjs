@@ -20,7 +20,7 @@ const WORK = ['read', 'write', 'bash', 'subagent', 'subagent_fork', 'workflow', 
 const COORDINATION = ['satellite_node', 'skill', 'ask_user_question', 'todo_write', 'list_agents', 'interrupt_agent',
   'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit']
 
-async function fixture({ register = [...WORK, ...COORDINATION], bodies = {} } = {}) {
+async function fixture({ native = true, register = [...WORK, ...COORDINATION], bodies = {} } = {}) {
   const ctx = new Context()
   const sections = []
   const roots = []
@@ -56,6 +56,7 @@ async function fixture({ register = [...WORK, ...COORDINATION], bodies = {} } = 
   })
   const unowned = new Set()
   await ctx.plugin(ToolRuntime)
+  if (native) await ctx.plugin(await import('@deepseek-ai/dsh-tool-registry-native'))
   for (const name of register) ctx.tools.register(defineTool({
     name, description: name, parameters: {},
     output: { schema: { type: 'string' }, render: (_, value) => [{ type: 'text', text: value }] },
@@ -223,8 +224,8 @@ test('unknown tree identity is denied for work tools, never treated as a member'
 })
 
 test('real PTC executor: coordinator run_code gets the native-only diagnostic and no program runs', async () => {
-  const f = await fixture()
-  const { apply: applyPtc } = await import('@deepseek-ai/dsh-tool-executor-ptc')
+  const f = await fixture({ native: false })
+  const { apply: applyPtc } = await import('@deepseek-ai/dsh-tool-registry-ptc')
   try {
     let programs = 0
     f.ctx.provide('ptcRuntime', {
@@ -282,7 +283,7 @@ test('root guard: one published ticket gates exactly the handed-back call; every
           if (name === 'tools') {
             return {
               get: (toolName, scope) => (scope === child ? childDefs.get(toolName) ?? realTools.get(toolName) : realTools.get(toolName, scope)),
-              executable: (toolName, scope) => realTools.executable(toolName, scope),
+              setRoot: realTools.setRoot,
             }
           }
           if (name === 'agents') return { get: (id) => f.live.get(id) }

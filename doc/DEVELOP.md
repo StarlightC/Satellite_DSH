@@ -79,9 +79,9 @@ ordinary sandbox、version-control 与 version-control approval 会以 `ENVIRONM
 
 ### 目标宿主与迁移理由
 
-- `engines`：Node `>=24.9.0`、DSH 安装范围 `>=0.2.2-alpha.3 <0.4.0`（含 `0.3.x`），包含 `0.2.2-rc.1`，不以验证基线限制安装。peer 保持版本区间，dev 依赖仍固定在已用的类型/测试基线（cordis `4.0.6-alpha.2`、schemastery `3.18.6-alpha.2`）；放宽安装范围不等于所有后续版本已验证。`npm ls @deepseek-ai/cordis` 必须只有一份。
+- Node `>=24.9.0`。DSH 的 engines 和 peer 范围均为 `>=0.2.2-alpha.3 <0.3 || >=0.3.0-alpha.1 <0.4`，显式包含 0.3.0 的预发布版。类型和单元测试基线为 DSH `0.3.0-rc.1`、Cordis `4.2.0`、Schemastery `3.20.0`。运行时必须与宿主共享同一份 Cordis。
 - 迁移原因：0.2.2 移除了 subagent 后端的 persona/toolFilter 能力与 `request` 包装，改为 `startActivation` 回执 + `agent/created`/`agent/pre-step`；角色提示与工具限制改由本插件在 exact child scope 用 `systemPrompt.section`/`tools.guard` 施加。旧 App（0.2.1/rc）不可安装，不提供版本豁免。
-- 执行器：只支持 native。`@deepseek-ai/dsh-tool-executor-ptc`（仅测试 devDependency，不进 peer）用于证明 PTC 下 `run_code` 被拒绝且不执行程序；alpha.3 没有公开的"查询作用域执行器"接口（`ToolRuntime.selectExecutor` 私有），因此诊断发生在第一次直接 `run_code`（只有 PTC 执行器会把它送到 guard）。
+- 只支持 native。0.3.x 使用 `tool-registry-native` 和 `tool-registry-ptc` 做正反对照，0.2.x 的 Loader 对照使用 `tool-executor-*`。父请求在新注册表中按执行路径调用 `get`，旧接口额外检查 `executable`。PTC 的 `run_code` 必须在执行前被拒绝。
 - schedule 协调白名单按 alpha.3 `dsh-tool-schedule` 真实注册名：`schedule_create/list/view/edit`。
 
 ## 资源路径约定（构建后最容易出错的一环）

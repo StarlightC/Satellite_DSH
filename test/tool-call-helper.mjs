@@ -4,7 +4,7 @@
 import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
 
 export async function executeTool(ctx, input) {
-  const pipeline = new ToolExecutionPipeline(ctx)
+  const pipeline = new ToolExecutionPipeline(ctx, ctx.tools)
   const prepared = await pipeline.prepare(input)
   const outcome = prepared.kind === 'dispatch' ? await pipeline.dispatch(prepared.exec) : prepared
   return pipeline.complete(prepared.exec, outcome)

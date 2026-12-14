@@ -1,4 +1,4 @@
-// Real DSH 0.2.2-alpha.3 Loader integration for Satellite.
+// Real DSH Loader integration for Satellite.
 //
 // Boots the shipped headless profile layers (dsh-base + dsh-headless) from the
 // exact installed @deepseek-ai/dsh with the Satellite bundle layer in a
@@ -11,6 +11,7 @@
 //
 // Run: npm run test:loader
 import test from 'node:test'
+import semver from 'semver'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -89,9 +90,10 @@ function nodeOf(request) {
   return /\[node=([\w-]+)\]/.exec(request.firstUser)?.[1]
 }
 
-test('composition: exact DSH 0.2.2-alpha.3 tree, one Cordis instance, Satellite rows active over native executor', () => {
+test('composition: supported DSH tree, one Cordis instance, Satellite rows active over native executor', () => {
   const anchor = JSON.parse(readFileSync(INSTALL_ANCHOR, 'utf8'))
-  assert.equal(anchor.version, '0.2.2-alpha.3')
+  const manifest = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'))
+  assert.ok(semver.satisfies(anchor.version, manifest.engines.dsh, { includePrerelease: true }), anchor.version)
   const cordisFrom = (dir) => realpathSync(createRequire(join(dir, 'package.json')).resolve('@deepseek-ai/cordis'))
   // The staged Satellite package resolves the installation's single Cordis copy.
   const fromSatellite = cordisFrom(world.staged)
@@ -104,10 +106,11 @@ test('composition: exact DSH 0.2.2-alpha.3 tree, one Cordis instance, Satellite 
     assert.ok(fromStaged.startsWith(`${dshPackageDir(peer)}/`), `${peer}: ${fromStaged}`)
   }
   const state = Object.fromEntries([...ctx.loader.entries()].map((e) => [e.options.id, e.options.disabled ? 'disabled' : e.fiber?.state]))
-  for (const id of ['satellite-slots', 'satellite-node', 'subagent', 'subagent-spawn-in-process', 'approval', 'agent-loop', 'tool-executor-native', 'sandbox-policy']) {
+  const prefix = typeof ctx.get('tools').setRoot === 'function' ? 'tool-registry' : 'tool-executor'
+  for (const id of ['satellite-slots', 'satellite-node', 'subagent', 'subagent-spawn-in-process', 'approval', 'agent-loop', `${prefix}-native`, 'sandbox-policy']) {
     assert.equal(state[id], 2, `${id} active`)
   }
-  assert.equal(state['tool-executor-ptc'], 'disabled')
+  assert.equal(state[`${prefix}-ptc`], 'disabled')
   assert.ok(ctx.get('tools').get('satellite_node'))
   // Real native delegation row registered under a non-default alias.
   assert.equal(state['satellite-test-delegate-task'], 2, 'delegate_task row active')
@@ -229,7 +232,7 @@ test('version-control: first child tool is VC; real status/diff/log/stage/commit
   for (const [index, text] of childTexts.entries()) assert.doesNotMatch(text, /denied|拒绝|Error/i, `step ${index}: ${text}`)
   assert.match(childTexts[0], /feature\.txt/)
   // Exactly one real approval per write, both answered through the real service.
-  assert.equal(state.approvals.length, 2, JSON.stringify({ approvals: state.approvals, texts }))
+  assert.equal(state.approvals.length, 2, JSON.stringify({ approvals: state.approvals, texts: childTexts }))
   assert.ok(state.approvals.every((a) => a.toolName === 'satellite_version_control'))
   const audits = [...events.values()].flat().filter((e) => e.type === 'approval/asked' || e.type === 'approval/decided')
   assert.equal(audits.filter((e) => e.type === 'approval/decided' && e.data.outcome === 'allowed-once').length, 2)
@@ -592,6 +595,12 @@ test('delegated approval: Android no-serial discover then screenshot through the
   ]
   try {
     await withFakeExecution(async (effects) => {
+      // Reject before the first successful screenshot grants this root session access.
+      const rejected = await delegatedChildCall('satellite_android_device', calls[1], 'rejected')
+      assert.match(rejected[0] ?? '', /APPROVAL_REJECTED|parent user rejected/, rejected[0])
+      assert.equal(state.approvals.length, 1, JSON.stringify(state.approvals))
+      assert.equal(effects.length, 0, 'rejected screenshot: zero adb')
+
       const texts = await delegatedChildCall('satellite_android_device', calls, 'allowed-once')
       assert.equal(texts.length, 2, JSON.stringify(texts))
       // Each device action asks the delegating parent exactly once through the real approval service.
@@ -610,17 +619,11 @@ test('delegated approval: Android no-serial discover then screenshot through the
       assert.equal(existsSync(join(world.repo, output)), true)
       assert.equal(readFileSync(join(world.repo, output)).length, 64)
 
-      // Same no-observation screenshot, but the parent rejects: approval covers
-      // discovery, so rejection must happen before any adb effect.
       const afterAllowed = effects.length
-      const rejected = await delegatedChildCall('satellite_android_device', { action: 'screenshot', output }, 'rejected')
-      assert.match(rejected[0] ?? '', /APPROVAL_REJECTED|parent user rejected/, rejected[0])
-      assert.equal(state.approvals.length, 1, JSON.stringify(state.approvals))
-      assert.equal(effects.length, afterAllowed, `delegated rejected screenshot: zero adb ${rejected[0]}`)
-
+      const nextShot = { action: 'screenshot', output: '.satellite/parity-shots/next.png' }
       approval.setPolicy(root, 'never')
       try {
-        const never = await delegatedChildCall('satellite_android_device', { action: 'screenshot', output }, 'allowed-once')
+        const never = await delegatedChildCall('satellite_android_device', nextShot, 'allowed-once')
         assert.match(never[0] ?? '', /never/, never[0])
         assert.equal(effects.length, afterAllowed, `delegated never screenshot: zero adb ${never[0]}`)
       } finally { approval.setPolicy(root, 'ask') }

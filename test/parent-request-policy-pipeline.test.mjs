@@ -26,6 +26,7 @@ async function world() {
   const asks = []
   ctx.provide('approval', { async request(request) { asks.push(request); return 'allowed-once' } })
   await ctx.plugin(ToolRuntime)
+  await ctx.plugin(await import('@deepseek-ai/dsh-tool-registry-native'))
   // Host policy: every plugin_manager call asks first (pre-execute, before guards).
   ctx.on('tools/pre-execute', (exec, next) => (exec.name === PARENT_TARGET_TOOL ? { kind: 'ask', reason: 'policy' } : next()))
 
@@ -53,7 +54,7 @@ async function world() {
   // The real registry decides get/executable; the fake child sees the global view.
   const rootTools = {
     get: (name, scope) => (scope === child ? childDefs.get(name) ?? ctx.tools.get(name) : ctx.tools.get(name, scope)),
-    executable: (name, scope) => ctx.tools.executable(name, scope),
+    setRoot: ctx.tools.setRoot,
   }
   const broker = createParentGrantBroker({
     defineTool,
@@ -76,7 +77,7 @@ async function world() {
   assert.equal(staged.status, 'proposed')
   assert.equal(openTicket(broker, 't1', signal, 'p1').status, 'ready')
 
-  const pipeline = new ToolExecutionPipeline(ctx)
+  const pipeline = new ToolExecutionPipeline(ctx, ctx.tools)
   const call = async (args, callId) => {
     const prepared = await pipeline.prepare({ name: PARENT_TARGET_TOOL, callId, arguments: args, agent: parent, signal })
     if (prepared.kind !== 'dispatch') return prepared
