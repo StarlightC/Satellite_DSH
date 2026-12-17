@@ -502,7 +502,7 @@ function buildPrompt({ task, skill, objective, versionControl }: { task: string;
     `方法技能：${skill}（若该技能不可用，请明确报告不可用，不要编造方法）`,
     `本节点目标：${objective}`,
     versionControl
-      ? '边界：只完成用户明确请求的本地5操作，不默认提交；写操作必须真实宿主单次批准，禁止远程、发布和其它历史操作，不自行推进下一节点。'
+      ? '边界：只完成用户明确请求的本地5操作，不默认提交；写操作必须真实宿主单次批准，禁止远程、发布和其它历史操作，不自行推进下一节点。子会话的 “Approval prompts are disabled in this session” 只适用于子会话自身的审批；satellite_version_control 的 stage / commit 由工具向委派父会话发起宿主审批，该提醒不表示父级审批已被拒。对明确请求且范围已核对的写操作，取得新鲜 expectedSnapshot 后实际调用对应的 stage 或 commit；每次写入仍须宿主单次批准。只有该次工具调用返回 status: blocked 时才引用其 message 原文报告阻塞，不自行归因；未调用、调用出错、取消或 effect-unknown 如实区分，不称为审批拒绝。不得请求子会话沙箱升级、绕行或自动重试写入。'
       : '边界：只完成本节点范围内的工作，不自行推进到下一节点，不执行提交或发布，不扩大任务范围。',
     '返回：实际做了什么、真实结果与证据位置、未完成或未验证的部分。',
   ].join('\n')

@@ -15,6 +15,34 @@ present a score as objectively certain or statistically calibrated confidence. A
 high total does not prove the option works, and a low total is not a measured
 failure rate.
 
+## Check scenario reachability
+
+Before defining or scoring options, check each assumed scenario that would
+justify handling or affect scope. Cite its real entry point, the ordered user or
+system actions, the relevant timing or overlap window, the prerequisites, and
+any existing guarantees that permit or prevent the sequence. Reuse bounded
+evidence and keep each account as short as the deciding fact allows.
+
+- **Reachable in practice:** Evidence shows the sequence can occur under
+  supported operating conditions. Consider handling it only if its impact
+  makes that necessary.
+- **Possible in code but unreachable in practice:** Evidence shows where the
+  actual sequence is blocked. Exclude it from the design, add no handling code
+  for it, and record a one-line exclusion if useful.
+- **Unknown:** Check the specific gap with the cheapest relevant evidence, such
+  as a state or navigation guard, lifecycle contract, or existing trace. If it
+  remains unresolved, list it as a decision item rather than designing for it
+  by default. Do not waive an existing safety or authorization boundary.
+
+Example: for "the account is switched while a request is in flight", compare the
+real operation chain from the switch entry point to the switch taking effect
+against the window in which the request is actually in flight. Code that merely
+allows the two to interleave does not make the scenario reachable.
+
+If the proposed scope grows, trace each added branch, guard, or fallback back
+to its assumption. Remove work justified only by an unreachable scenario;
+separate work that depends on an unresolved assumption.
+
 ## Dimensions
 
 Score the option actually proposed, not a preferred implementation. A dimension
