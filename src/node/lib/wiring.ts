@@ -366,6 +366,12 @@ interface DelegationRecord {
    * tool and guard only; an already staged proposal survives a normal child end.
    */
   removeParentRequest?: () => void
+  /** Base child only: bind the request tool for this exact record when available (idempotent). */
+  bindParentRequest?: () => void
+  /** Applied child mode the current request binding was made for. */
+  parentRequestMode?: SandboxMode
+  /** An early (`subagent/start`) bind failure; the receipt rejects the start with it. */
+  parentRequestFailure?: { readonly error: unknown }
 }
 
 /**
@@ -956,7 +962,8 @@ export function createNodeRuntime(options: CreateNodeRuntimeOptions): NodeRuntim
     entry.state = 'provisional'
     return undefined
   })
-  // Observation only: records the matching runId; never authorizes.
+  // Records the matching runId and prepares a base child's request tool; never
+  // activates or authorizes (the receipt does).
   ctx.on?.('subagent/start', (info) => {
     const entry = delegations.get(info.id)
     if (!entry) return
@@ -966,6 +973,14 @@ export function createNodeRuntime(options: CreateNodeRuntimeOptions): NodeRuntim
       return
     }
     entry.runId = info.runId
+    // Base child: bind the request tool now, before the host delivers the first prompt
+    // and the child's first step captures its tools. Still inactive until the receipt.
+    try {
+      entry.bindParentRequest?.()
+    } catch (error) {
+      entry.parentRequestFailure = { error }
+      revoke(entry)
+    }
   })
   ctx.on?.('subagent/end', (info) => {
     const entry = delegations.get(info.id)
@@ -1128,6 +1143,38 @@ export function createNodeRuntime(options: CreateNodeRuntimeOptions): NodeRuntim
       ...(role.persona ? { persona: role.persona } : {}),
       ...(role.toolFilter ? { toolFilter: role.toolFilter } : {}),
     }
+    const parentModeOf = (): unknown => {
+      try { return policy.resolve({ session: exec.agent.session })?.mode } catch { return undefined }
+    }
+    // Base child only: register the child-scoped request tool. The capability is
+    // optional: a read-only applied mode, a wider parent or a host without the scoped
+    // registry binds nothing and the node runs normally (the task already told the
+    // child when that was predictable). Any other bind failure rejects the start.
+    const parentRequest = params.parentRequest
+    if (parentRequest !== undefined) {
+      record.bindParentRequest = (): void => {
+        if (record.removeParentRequest !== undefined
+          || parentBroker.issuer.unavailableReason(record.mode, parentModeOf()) !== undefined) return
+        const childMode = record.mode
+        record.removeParentRequest = parentBroker.issuer.bind({
+          ...(role.toolFilter ? { toolFilter: role.toolFilter } : {}),
+          childMode,
+          parentMode: parentModeOf,
+          child: record.child! as unknown as ParentScopeAgent,
+          parent: exec.agent as unknown as ParentScopeAgent,
+          parentSession: record.parentSession,
+          nodeId: parentRequest.nodeId,
+          ...(parentRequest.unit !== undefined ? { unit: parentRequest.unit } : {}),
+          runId: record.runId!,
+          callToken: parentRequest.callToken,
+          parentCallId: parentRequest.parentCallId,
+          signal: parentRequest.signal,
+          execution: parentRequest.execution,
+          live: () => delegationLive(record),
+        })
+        record.parentRequestMode = childMode
+      }
+    }
     if (exec.signal.aborted) return { ok: false, error: '调用已取消，未启动子 Agent' }
     delegations.set(childId, record)
 
@@ -1185,6 +1232,7 @@ export function createNodeRuntime(options: CreateNodeRuntimeOptions): NodeRuntim
         await finish()
         throw new Error('委派在启动回执前已取消或卸载，子 Agent 已释放')
       }
+      if (record.parentRequestFailure !== undefined) throw record.parentRequestFailure.error
       // Receipt: every identity must still match before any fallible preparation…
       const assertReceipt = (): void => {
         if (activation!.childId !== childId || record.state !== 'provisional' || record.runId === undefined
@@ -1219,33 +1267,17 @@ export function createNodeRuntime(options: CreateNodeRuntimeOptions): NodeRuntim
           toolOf: (name) => ctx.tools.get?.(name, child),
         })
       }
-      // Base child only: register the child-scoped request tool. The capability is
-      // optional: a read-only applied mode, a wider parent or a host without the scoped
-      // registry binds nothing and the node runs normally (the task already told the
-      // child when that was predictable). Any other bind failure still rejects the start.
-      const parentModeOf = (): unknown => {
-        try { return policy.resolve({ session: exec.agent.session })?.mode } catch { return undefined }
+      // The receipt stays the capability's truth: an early binding survives only for the
+      // same applied mode while still available; otherwise it is removed here, and a
+      // binding the receipt allows is (re)made now (a failure rejects the start).
+      if (record.removeParentRequest !== undefined && (record.parentRequestMode !== record.mode
+        || parentBroker.issuer.unavailableReason(record.mode, parentModeOf()) !== undefined)) {
+        const remove = record.removeParentRequest
+        record.removeParentRequest = undefined
+        record.parentRequestMode = undefined
+        remove()
       }
-      if (params.parentRequest !== undefined
-        && parentBroker.issuer.unavailableReason(record.mode, parentModeOf()) === undefined) {
-        const child = record.child!
-        record.removeParentRequest = parentBroker.issuer.bind({
-          ...(role.toolFilter ? { toolFilter: role.toolFilter } : {}),
-          childMode: record.mode,
-          parentMode: parentModeOf,
-          child: child as unknown as ParentScopeAgent,
-          parent: exec.agent as unknown as ParentScopeAgent,
-          parentSession: record.parentSession,
-          nodeId: params.parentRequest.nodeId,
-          ...(params.parentRequest.unit !== undefined ? { unit: params.parentRequest.unit } : {}),
-          runId: record.runId!,
-          callToken: params.parentRequest.callToken,
-          parentCallId: params.parentRequest.parentCallId,
-          signal: params.parentRequest.signal,
-          execution: params.parentRequest.execution,
-          live: () => delegationLive(record),
-        })
-      }
+      record.bindParentRequest?.()
       // …and again after it, then activate synchronously and release the barrier.
       assertReceipt()
       record.state = 'active'

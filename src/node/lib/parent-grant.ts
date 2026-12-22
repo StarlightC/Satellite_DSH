@@ -374,7 +374,8 @@ const TOOL_DESCRIPTION =
 const PARAMETERS = Object.freeze({
   tool: { type: 'string', required: true, description: '父会话中原工具的名称。' },
   arguments: {
-    type: 'json', required: true,
+    // `json` compiles to an untyped schema, so models may send a string; declare an open object.
+    type: 'object', additionalProperties: true, required: true,
     description: '该工具的完整精确参数对象（JSON 对象），按原工具 schema 填写；主 Agent 只能原样调用。',
   },
   reason: { type: 'string', description: '可选：交回原因，仅作数据，不是批准。' },

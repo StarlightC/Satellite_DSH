@@ -193,6 +193,19 @@ test('generic request validation: shape, excluded targets, target schema, visibi
   assert.match(role.note ?? '', /来源角色不允许 bash/)
 })
 
+test('the real tool schema declares arguments as a required object; a JSON string is refused without spending the request', async () => {
+  const w = world()
+  w.bind()
+  const tool = w.childDefs.get(PARENT_REQUEST_TOOL)
+  assert.equal(tool.parameters.properties.arguments.type, 'object', 'models see an object, not an untyped value')
+  assert.ok(tool.parameters.required.includes('arguments'))
+  await assert.rejects(
+    w.request({ ...valid, arguments: JSON.stringify(valid.arguments) }),
+    (error) => error.name === 'ToolArgsError',
+  )
+  assert.equal((await w.request(valid)).status, 'proposed', 'the legal request still stages after the refused string')
+})
+
 test('read-only source or a wider parent provides no capability; a later widening revokes the ticket', async () => {
   const w = world()
   assert.throws(() => w.bind({ childMode: 'read-only' }), /只读/)

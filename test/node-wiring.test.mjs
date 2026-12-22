@@ -28,7 +28,7 @@ const PROBE_TOOLS = ['satellite_node', 'edit', 'write', 'bash', 'read', 'skill']
  * pre-step barrier and scope effects exactly where the runtime installs them.
  */
 function makeChild(id, session) {
-  const child = { id, session, guards: [], sections: [], preSteps: [], effects: [], tools: new Map() }
+  const child = { id, session, guards: [], sections: [], preSteps: [], effects: [], tools: new Map(), stepTools: [] }
   const tools = {
     guard(fn) { child.guards.push(fn); return () => {} },
     register(definition) {
@@ -49,8 +49,9 @@ function makeChild(id, session) {
     },
     effect(fn) { child.effects.push(fn()) },
   }
-  /** Run the child's pre-step chain the way the agent loop does. */
+  /** Run the child's pre-step chain the way the agent loop does: tools are captured first. */
   child.step = async (signal = new AbortController().signal) => {
+    child.stepTools.push([...child.tools.keys()])
     let decision = { kind: 'enter', messages: [] }
     for (const listener of [...child.preSteps].reverse()) {
       const inner = decision
@@ -2215,9 +2216,22 @@ test('host contract gate: npm 0.2.2-alpha.3 shape (no rootOf) refuses the node r
   assert.deepEqual(missingHostContracts({ get: () => undefined }), ['subagents.rootOf', 'subagents.startActivation', 'subagents.getProvider', 'tools.guard', 'tools.get', 'ctx.on(agent/created)'])
 })
 
-test('只有非只读的基础 child 获得父请求能力：只读节点与扩展角色都没有', async () => {
+/**
+ * Host order (DSH subagent manager + agent loop): `subagent/start` fires before the first
+ * prompt is delivered, the woken driver captures the step's tools, then runs pre-step
+ * (parked at the barrier until the receipt). Records whether that first snapshot has the tool.
+ */
+const firstStepTools = (seen, key = (spec) => spec.label) => async ({ child, spec }) => {
+  void child.step()
+  seen[key(spec)] = child.stepTools[0].includes('satellite_parent_request')
+}
+const activeTools = (seen, key = (spec) => spec.label) => async ({ child, spec }) => {
+  seen[`${key(spec)}:active`] = child.tools.has('satellite_parent_request')
+}
+
+test('只有非只读的基础 child 在首步工具快照里获得父请求能力：只读节点与扩展角色都没有', async () => {
   const seen = {}
-  const h = setup({ childRun: async ({ child, entry }) => { seen[entry.label] = child.tools.has('satellite_parent_request') } })
+  const h = setup({ afterCreate: firstStepTools(seen), childRun: activeTools(seen) })
   // 扩展角色在 before 阶段运行：同一节点、同一宿主，但扩展 child 不得获得父请求工具。
   h.registry.register({
     id: 'test.implement-before', slot: 'implement.before', slotVersion: 1,
@@ -2228,28 +2242,87 @@ test('只有非只读的基础 child 获得父请求能力：只读节点与扩�
   const value = await h.hostCall({ node: 'implement', task: '实施' }, parentExec)
   assert.equal(value.kind, 'completed')
   assert.equal(seen['test.implement-before:implementation'], false, '扩展 role child 没有父请求工具')
+  assert.equal(seen['test.implement-before:implementation:active'], false, '扩展 role child 在回执后仍没有父请求工具')
   assert.equal(seen['satellite_node:implement'], true, 'base child 有父请求工具')
+  assert.equal(seen['satellite_node:implement:active'], true, 'base child 在回执后仍有父请求工具')
 
   // A read-only base role (context) never receives the tool, even with a trusted callId.
-  const other = setup({ childRun: async ({ child }) => { seen.contextHasTool = child.tools.has('satellite_parent_request') } })
+  const other = setup({ afterCreate: firstStepTools(seen, () => 'contextHasTool'), childRun: activeTools(seen, () => 'contextHasTool') })
   const contextExec = { ...fakeExec('root-session-2'), callId: 'call-2' }
   const contextValue = await other.hostCall({ node: 'context', task: '调查' }, contextExec)
   assert.equal(contextValue.kind, 'completed')
   assert.equal(seen.contextHasTool, false)
+  assert.equal(seen['contextHasTool:active'], false, 'context child 在回执后仍没有父请求工具')
   assert.equal(contextValue.parentAction, undefined)
   assert.match(JSON.stringify(other.calls.activations[0]), /来源角色为只读/)
 
   // A workspace-write validate base child may request; a wider parent disables it.
-  const validate = setup({ childRun: async ({ child }) => { seen.validateHasTool = child.tools.has('satellite_parent_request') } })
+  const validate = setup({ afterCreate: firstStepTools(seen, () => 'validateHasTool'), childRun: activeTools(seen, () => 'validateHasTool') })
   await validate.hostCall({ node: 'validate', task: '验证' }, { ...fakeExec('root-session-3'), callId: 'call-3' })
   assert.equal(seen.validateHasTool, true)
-  const wider = setup({ childRun: async ({ child }) => { seen.widerHasTool = child.tools.has('satellite_parent_request') } })
+  assert.equal(seen['validateHasTool:active'], true)
+  const wider = setup({ afterCreate: firstStepTools(seen, () => 'widerHasTool'), childRun: activeTools(seen, () => 'widerHasTool') })
   const widerExec = { ...fakeExec('root-session-4', 'danger-full-access'), callId: 'call-4' }
   const widerValue = await wider.hostCall({ node: 'implement', task: '实施' }, widerExec)
   assert.equal(widerValue.kind, 'completed', '父更宽时普通节点照常完成')
   assert.equal(seen.widerHasTool, false)
+  assert.equal(seen['widerHasTool:active'], false, '父会话更宽时子会话在回执后仍没有父请求工具')
   assert.match(JSON.stringify(wider.calls.activations[0]), /更宽/)
 })
+
+test('父请求早绑定：只读收窄不绑定或在回执处移除，早绑定失败拒绝启动并清理', async () => {
+  // Narrowed to read-only during creation: never bound, the node still completes.
+  const seen = {}
+  const narrowed = setup({ setupMode: 'read-only', afterCreate: firstStepTools(seen, () => 'readOnly') })
+  const narrowedValue = await narrowed.hostCall({ node: 'implement', task: '实施' }, { ...fakeExec('root-ro'), callId: 'call-1' })
+  assert.equal(narrowedValue.kind, 'completed')
+  assert.equal(seen.readOnly, false)
+
+  // Narrowed after subagent/start (a later writer): the receipt removes the early binding;
+  // the definition captured in the first snapshot no longer stages anything.
+  let captured
+  const late = setup({
+    afterCreate: async (input) => {
+      await firstStepTools(seen, () => 'lateFirstStep')(input)
+      captured = input.child.tools.get('satellite_parent_request')
+      input.child.session.append('sandbox/mode', { mode: 'read-only' })
+    },
+    childRun: async ({ child }) => {
+      seen.lateActive = child.tools.has('satellite_parent_request')
+      seen.lateStaged = await captured.options.execute(
+        { tool: 'plugin_manager', arguments: { action: 'list_plugins' } },
+        { agent: child, callId: 'child-call-1', signal: new AbortController().signal },
+      )
+    },
+  })
+  const lateValue = await late.hostCall({ node: 'implement', task: '实施' }, { ...fakeExec('root-late'), callId: 'call-1' })
+  assert.equal(lateValue.kind, 'completed')
+  assert.equal(seen.lateFirstStep, true, 'bound before the receipt')
+  assert.equal(seen.lateActive, false, 'removed at the receipt')
+  assert.equal(seen.lateStaged.status, 'rejected')
+  assert.match(seen.lateStaged.note, /没有有效的父请求绑定/)
+  assert.equal(lateValue.parentAction, undefined)
+
+  // An early bind failure is contained by the host; the start must still fail closed.
+  let parked
+  const failing = setup({
+    laterAgentListeners: [({ agent }) => {
+      const get = agent.ctx.get
+      agent.ctx.get = (name) => (name === 'tools'
+        ? { ...get(name), register() { throw new Error('scoped register failed') } }
+        : get(name))
+    }],
+    afterCreate: async ({ child }) => { parked = child.step() },
+  })
+  const failed = await failing.hostCall({ node: 'implement', task: '实施' }, { ...fakeExec('root-fail'), callId: 'call-1' })
+  assert.equal(failed.kind, 'failed')
+  assert.match(failed.result, /scoped register failed/)
+  const child = failing.calls.activations[0].child
+  assert.equal(child.tools.has('satellite_parent_request'), false)
+  assert.deepEqual(await parked, { kind: 'reject' })
+  assert.deepEqual(failing.calls.disposed, [child.id])
+})
+
 
 test('failed base 不发布父请求', async () => {
   const h = setup({
