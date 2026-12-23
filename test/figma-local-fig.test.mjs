@@ -728,7 +728,8 @@ function runnerFixture({ anchor = { skillDir: SKILL_DIR }, projectSkill, outcome
       processPath(t) { return t.targetKey; },
       async stat(t) {
         state.touched.push(t.targetKey);
-        if (t.targetKey === '/etc/os-release' || t.targetKey === '/proc/version') return undefined; // Apple route only
+        if (t.targetKey === '/System/Library/CoreServices/SystemVersion.plist' || t.targetKey === '/usr/bin/sw_vers') return { type: 'file' };
+        if (t.targetKey === '/etc/os-release' || t.targetKey === '/proc/version') return undefined;
         try { const s = lstatSync(t.targetKey); return { type: s.isDirectory() ? 'directory' : 'file' }; } catch { return undefined; }
       },
       async readBytes(t, _signal, cap) { state.touched.push(t.targetKey); const b = readFileSync(t.targetKey); assert.ok(b.length <= cap); return b; },
