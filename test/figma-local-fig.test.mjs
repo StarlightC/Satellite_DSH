@@ -715,9 +715,18 @@ const SKILL_DIR = fileURLToPath(new URL('../node/skills/figma-design-inspection'
 const BUNDLED_BYTES = readFileSync(join(SKILL_DIR, 'scripts', 'parse-fig.mjs'), 'utf8');
 const { BUILTIN_SCRIPT, BUILTIN_SKILL, registerSkillScriptTool } = await import('../src/node/lib/skill-scripts.ts');
 
-function runnerFixture({ anchor = { skillDir: SKILL_DIR }, projectSkill, outcome = 'allowed-once' } = {}) {
+// The fixture's host is always the Apple world. `hostWorld` only adds a controlled overlay (symlink aliases and files that
+// exist "on the host") so a Linux-like alias layout can be simulated without depending on the machine running the test.
+const APPLE_HOST_MARKERS = ['/System/Library/CoreServices/SystemVersion.plist', '/usr/bin/sw_vers'];
+const LINUX_HOST_MARKERS = ['/etc/os-release', '/proc/version'];
+function runnerFixture({ anchor = { skillDir: SKILL_DIR }, projectSkill, outcome = 'allowed-once', hostWorld = {} } = {}) {
   const state = { approvals: [], specs: [], lookups: [], touched: [] };
-  const canonical = (p) => { try { return realpathSync(p); } catch { return p; } };
+  const aliases = hostWorld.aliases ?? new Map();
+  const overlayFiles = hostWorld.files ?? new Set();
+  const isHostMarker = (p) => APPLE_HOST_MARKERS.includes(p) || LINUX_HOST_MARKERS.includes(p);
+  // Platform markers are never canonicalised: on Ubuntu /etc/os-release is a symlink to /usr/lib/os-release, and resolving
+  // it would move the probe off the key the Apple fixture answers for.
+  const canonical = (p) => { if (isHostMarker(p)) return p; if (aliases.has(p)) return aliases.get(p); try { return realpathSync(p); } catch { return p; } };
   const services = {
     workingDirectory: { async ensure() { return RUN_DIR; } },
     skills: { async get(name) { state.lookups.push(name); return projectSkill; } },
@@ -728,8 +737,9 @@ function runnerFixture({ anchor = { skillDir: SKILL_DIR }, projectSkill, outcome
       processPath(t) { return t.targetKey; },
       async stat(t) {
         state.touched.push(t.targetKey);
-        if (t.targetKey === '/System/Library/CoreServices/SystemVersion.plist' || t.targetKey === '/usr/bin/sw_vers') return { type: 'file' };
-        if (t.targetKey === '/etc/os-release' || t.targetKey === '/proc/version') return undefined;
+        if (APPLE_HOST_MARKERS.includes(t.targetKey)) return { type: 'file' };
+        if (LINUX_HOST_MARKERS.includes(t.targetKey)) return undefined;
+        if (overlayFiles.has(t.targetKey)) return { type: 'file' };
         try { const s = lstatSync(t.targetKey); return { type: s.isDirectory() ? 'directory' : 'file' }; } catch { return undefined; }
       },
       async readBytes(t, _signal, cap) { state.touched.push(t.targetKey); const b = readFileSync(t.targetKey); assert.ok(b.length <= cap); return b; },
@@ -902,4 +912,16 @@ test('built-in entry: the bundled module bytes changing after approval stop exec
   f.services.fs.readBytes = async (...args) => { const b = await original(...args); return ++reads > 1 ? Buffer.concat([b, Buffer.from('\n//x')]) : b; };
   await assert.rejects(f.call(builtin({ fig: '/a.fig', page: 'A' })), /changed after approval/);
   assert.equal(f.state.specs.length, 0);
+});
+
+test('built-in entry: Apple host stays Apple when the Linux markers are symlink aliases that exist on a Linux-like host', async () => {
+  const hostWorld = { aliases: new Map([['/etc/os-release', '/usr/lib/os-release']]), files: new Set(['/usr/lib/os-release', '/proc/version']) };
+  const f = runnerFixture({ hostWorld });
+  const original = f.services.fs.readBytes;
+  let reads = 0;
+  f.services.fs.readBytes = async (...args) => { const b = await original(...args); return ++reads > 1 ? Buffer.concat([b, Buffer.from('\n//x')]) : b; };
+  await assert.rejects(f.call(builtin({ fig: '/a.fig', page: 'A' })), /changed after approval/);
+  assert.equal(f.state.approvals.length, 1, 'platform detection passed before approval');
+  assert.equal(f.state.specs.length, 0);
+  assert.ok(!f.state.touched.includes('/usr/lib/os-release'), 'the Linux alias target is never probed');
 });
