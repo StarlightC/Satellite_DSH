@@ -111,14 +111,18 @@ final confinement and immediately before write spawn. No long-lived digest cache
 Reads use lightweight HEAD/index before/after checks and metadata startup checks,
 not a full observation before every Git read. Each request makes one base observation;
 the final write freeze and required post-write facts are separate bounded checks.
-Commit returns before/after HEAD, index digest and actual whole-index scope, so do
-not issue a follow-up status/log on success. Stage still needs one fresh status before
+Commit returns before/after HEAD, index digest and a scope of the staged paths
+(index vs HEAD, both sides of a rename, empty tree on an unborn branch), so do not
+issue a follow-up status/log on success. That scope is read before approval and
+stays valid only through the existing HEAD/index recheck before spawn; it is not a
+post-commit tree read or proof, and approval still covers the whole index.
+Stage still needs one fresh status before
 commit (two statuses total); no cross-parent/child replacement-token framework.
 Commit approval still contains the COMPLETE actual index and binary patch, never
 an abbreviated summary. Display diff has a 128 KiB per-stream preview budget and
 explicit truncation flags; a preview is not complete summary or approval material.
 Other snapshot-bearing reads still require complete output. Internal index/status
-cached raw diff/approval patch reads retain the existing 16 MiB per-stream buffered
+cached raw diff/staged name list/approval patch reads retain the existing 16 MiB per-stream buffered
 resource cap: truncation refuses the operation, never approves incomplete content.
 This is an operation limit, not unlimited support or a whole-process memory bound.
 No artificial approval-reason length gate.
