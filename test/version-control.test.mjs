@@ -167,6 +167,9 @@ test('literal argv, clean inherited env, normal remote, five actions and initial
   assert.deepEqual(approval.entireIndex.map(e => e.path).sort(), [name, 'other.txt'].sort())
   assert.equal(approval.head, null); assert.ok(approval.indexPatch.includes('already staged'))
   assert.equal(f.git(['show', 'HEAD:other.txt']), 'already staged\n')
+  // Initial commit: the staged scope is every path in the new root tree (independent Git read).
+  assert.deepEqual(result.actualScope, f.git(['ls-tree', '-r', '-z', '--name-only', 'HEAD']).split('\0').filter(Boolean))
+  assert.deepEqual([...result.actualScope].sort(), [name, 'other.txt'].sort())
   assert.match((await h.exec({ action: 'log', count: 1 })).stdout, /fixture initial/)
   for (const spec of h.calls.spawn) {
     assert.deepEqual(spec.argv.slice(0, 2), ['/usr/bin/env', '-i'])
@@ -276,6 +279,8 @@ test('status preserves staged deletion at a D/F boundary and commit leaves unrel
   const committed = await h.exec({ action: 'commit', message: 'delete leaf only', expectedSnapshot: await h.snapshot() })
   assert.equal(committed.status, 'succeeded', JSON.stringify(committed))
   assert.match(f.git(['diff-tree', '--no-commit-id', '--name-status', '-r', 'HEAD']), /^D\s+x\n$/)
+  // The staged deletion is the whole reported scope; unchanged tracked `keep`/.gitignore are not.
+  assert.deepEqual(committed.actualScope, ['x'])
   assert.equal(await readFile(join(f.root, 'x/y'), 'utf8'), 'unrelated ignored content')
   const plan = JSON.parse(h.calls.approval[0].reason.split('\n').slice(1).join('\n'))
   assert.match(plan.indexPatch, /deleted file mode/); assert.ok(!plan.indexPatch.includes('unrelated ignored content'))
@@ -301,7 +306,10 @@ test('ordinary symlink/index mode, ignored dependency links, hardlinks and POSIX
   assert.equal((await stage(h, names)).status, 'succeeded')
   const plan = JSON.parse(h.calls.approval.at(-1).reason.split('\n').slice(1).join('\n'))
   assert.equal(plan.targets.find(e => e.path === 'page-link').linkTextBase64, Buffer.from('Nextpages/[id].tsx').toString('base64'))
-  assert.equal((await h.exec({ action: 'commit', message: 'links and literal names', expectedSnapshot: await h.snapshot() })).status, 'succeeded')
+  const committed = await h.exec({ action: 'commit', message: 'links and literal names', expectedSnapshot: await h.snapshot() })
+  assert.equal(committed.status, 'succeeded', JSON.stringify(committed))
+  // NUL-separated scope keeps literal names Git would C-quote in line output (backslash).
+  assert.deepEqual([...committed.actualScope].sort(), [...names].sort())
   assert.match(f.git(['ls-files', '--stage']), /120000 .*\tpage-link/)
   assert.equal((await h.exec({ action: 'diff', target: 'staged', paths: ['Nextpages/[id].tsx'] })).status, 'succeeded')
   await f.put('Nextpages/[id].tsx', 'observed page change\n')
@@ -492,6 +500,21 @@ test('parent read-only and partial native enforcement never write or ask approva
   }
 })
 
+test('commit blocks an unstaged-only edit without approval or changing HEAD', async t => {
+  const f = await fixture(t)
+  await f.put('x', 'seed'); f.git(['add', '--', 'x']); f.git(['commit', '--quiet', '-m', 'fixture seed'])
+  const head = f.git(['rev-parse', 'HEAD']).trim()
+  await f.put('x', 'unstaged edit')
+  const h = host(f)
+  const result = await h.exec({ action: 'commit', message: 'unstaged only', expectedSnapshot: await h.snapshot() })
+  assert.equal(result.status, 'blocked', JSON.stringify(result)); assert.match(result.message, /no staged change/)
+  assert.ok(h.calls.spawn.some(({ argv }) => argv.includes('--cached') && argv.includes('--name-only') && argv.includes('--exit-code')))
+  assert.equal(h.calls.approval.length, 0); assert.equal(h.calls.write, 0)
+  assert.equal(f.git(['rev-parse', 'HEAD']).trim(), head)
+  assert.equal(f.git(['diff', '--cached', '--exit-code']), '')
+  assert.equal(await readFile(join(f.root, 'x'), 'utf8'), 'unstaged edit')
+})
+
 test('empty/no-change/conflicted index rejected; existing locks respected and never removed', async t => {
   const f = await fixture(t), h = host(f)
   assert.equal((await h.exec({ action: 'commit', message: 'empty', expectedSnapshot: await h.snapshot() })).status, 'blocked')
@@ -617,10 +640,25 @@ test('commit ignores unrelated worktree changes during approval and returns fina
   const result = await h.exec({ action: 'commit', message: 'only index', expectedSnapshot: token })
   assert.equal(result.status, 'succeeded', JSON.stringify(result))
   assert.match(result.beforeHead, /^[a-f0-9]{40}$/); assert.match(result.afterHead, /^[a-f0-9]{40}$/)
-  assert.notEqual(result.beforeHead, result.afterHead); assert.deepEqual(result.actualScope, ['x', 'y'])
+  // Scope is the staged change only, not the whole index: unchanged/unstaged tracked `y` is excluded,
+  // and it matches the files Git actually recorded in the new commit.
+  assert.notEqual(result.beforeHead, result.afterHead); assert.deepEqual(result.actualScope, ['x'])
+  assert.equal(f.git(['diff-tree', '--no-commit-id', '--name-only', '-r', result.beforeHead, result.afterHead]), 'x\n')
+  const plan = JSON.parse(h.calls.approval.at(-1).reason.split('\n').slice(1).join('\n'))
+  assert.deepEqual(plan.entireIndex.map(e => e.path), ['x', 'y'])
   assert.equal(result.indexDigest, createHash('sha256').update(await readFile(join(f.root, '.git/index'))).digest('hex'))
   assert.ok(h.calls.spawn.slice(start).every(s => !s.argv.includes('status') && !s.argv.includes('log')))
   assert.equal(f.git(['show', 'HEAD:y']), 'seed')
+})
+
+test('commit scope lists both sides of a staged rename even when repository config enables rename detection', async t => {
+  const f = await fixture(t); await f.put('old.txt', 'renamed content\n'); await f.put('keep.txt', 'keep\n')
+  f.git(['add', '--', 'old.txt', 'keep.txt']); f.git(['commit', '--quiet', '-m', 'seed'])
+  f.git(['config', 'diff.renames', 'true']); f.git(['mv', '--', 'old.txt', 'new.txt'])
+  const h = host(f), result = await h.exec({ action: 'commit', message: 'rename', expectedSnapshot: await h.snapshot() })
+  assert.equal(result.status, 'succeeded', JSON.stringify(result))
+  assert.deepEqual(result.actualScope, ['new.txt', 'old.txt'])
+  assert.equal(f.git(['diff-tree', '--no-commit-id', '--no-renames', '--name-only', '-r', 'HEAD']), 'new.txt\nold.txt\n')
 })
 
 test('one combined diff returns explicit preview, while internal approval truncation still refuses', async t => {

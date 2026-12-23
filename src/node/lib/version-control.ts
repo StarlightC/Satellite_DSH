@@ -370,14 +370,17 @@ export function createLocalVersionControl(deps: LocalGitDependencies): {
             if (snap.state.files.get(path) !== state.files.get(path) || JSON.stringify(snap.state.fileKinds.get(path)) !== JSON.stringify(state.fileKinds.get(path))) deny('stage target changed since status')
           }
           if (state.locks.length) deny(`Git locks present (not removed): ${state.locks.join(', ')}`)
-          let args: string[], indexPatch: string | undefined, identity: GitIdentity | undefined
+          let args: string[], indexPatch: string | undefined, identity: GitIdentity | undefined, stagedPaths: string[] = []
           if (r.action === 'stage') {
             await validatePaths(r.paths)
             args = ['add', '--', ...r.paths]
           } else {
             if (!index.length) deny('empty index')
-            const changed = await read(['diff', '--cached', '--quiet', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--'], [0, 1])
+            // Staged leaves (index vs HEAD, or vs the empty tree on an unborn branch);
+            // --no-renames keeps both sides of a rename. Reported as the commit scope.
+            const changed = await read(['diff', '--cached', '--name-only', '-z', '--exit-code', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--'], [0, 1], INTERNAL_BYTES)
             if (changed.exitCode === 0) deny('no staged change')
+            stagedPaths = changed.stdout.text.split('\0').filter(Boolean)
             indexPatch = (await read(['diff', '--cached', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', '--submodule=short', '--'], [0], INTERNAL_BYTES)).stdout.text
             args = ['commit', '--no-gpg-sign', '--no-verify', '-m', r.message]
             identity = await resolveCommitIdentity(deps, state.configUser)
@@ -413,7 +416,7 @@ export function createLocalVersionControl(deps: LocalGitDependencies): {
             const afterResult = await run(['rev-parse', '--verify', '--quiet', 'HEAD'])
             const afterHead = afterResult.exitCode === 1 ? null : afterResult.stdout.text.trim()
             if (![0, 1].includes(afterResult.exitCode ?? -1) || afterResult.stdout.truncated || afterResult.stderr.truncated || afterResult.aborted || afterResult.timedOut || afterResult.cleanup !== 'completed' || afterResult.failureDetail || (afterHead !== null && !/^[a-f0-9]{40}$/.test(afterHead))) deny('post-write HEAD unavailable')
-            return { status: 'succeeded', action: r.action, exitCode: result.exitCode, stdout: result.stdout.text, stderr: result.stderr.text, stdoutTruncated: result.stdout.truncated, stderrTruncated: result.stderr.truncated, beforeHead: head, afterHead, indexDigest: after.indexDigest, actualScope: r.action === 'stage' ? r.paths : index.map(e => e.path) }
+            return { status: 'succeeded', action: r.action, exitCode: result.exitCode, stdout: result.stdout.text, stderr: result.stderr.text, stdoutTruncated: result.stdout.truncated, stderrTruncated: result.stderr.truncated, beforeHead: head, afterHead, indexDigest: after.indexDigest, actualScope: r.action === 'stage' ? r.paths : stagedPaths }
           } catch (error) {
             return { status: 'effect-unknown', action: r.action, message: `Write completed but post-write facts unavailable: ${error instanceof Error ? error.message : String(error)}. Observe before any new decision; never automatically retry.` }
           }

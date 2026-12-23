@@ -26,8 +26,12 @@ Never infer a commit request from “finish”, a feature or a passing test.
    files: check that full scope against the request, not just the last stage list.
    Do not silently stage extras or unstage anything. Already approved content does
    not require another user line-by-line review.
-4. Request the commit with a concise message. On success report message, returned
-   hash and scope, then stop; do not proactively call log/status again.
+ 4. Request the commit with a concise message. On success report message, returned
+    hash and scope, then stop; do not proactively call log/status again. Approval
+    still covers the entire actual index. The returned scope is the staged
+    difference derived from the existing snapshot; the write freeze checks that
+    the observed HEAD/index state has not changed. It does not reread the path list
+    or prove the resulting commit tree.
 
 Only `satellite_version_control` performs these operations. Its `request` selects
 `status`, `diff`, `log`, `stage` or `commit`; use its schema for arguments. Stage
