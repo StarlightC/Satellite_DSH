@@ -7,6 +7,7 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
 
@@ -19,7 +20,7 @@ import { SatelliteDelegatedApproval } from './lib/approval-service.js'
 import type { NodeRuntimeContext } from './lib/wiring.js'
 import { registerReuseQuery } from './lib/reuse-tools.js'
 import type { ReuseToolContext } from './lib/reuse-tools.js'
-import { registerSkillScriptTool } from './lib/skill-scripts.js'
+import { BUILTIN_SKILL, registerSkillScriptTool } from './lib/skill-scripts.js'
 import type { SkillScriptContext } from './lib/skill-scripts.js'
 
 // skills 是硬依赖：节点工具必须能注册并核对方法技能，不能靠装配顺序碰运气。
@@ -64,14 +65,15 @@ export const Config = z.object({
 export function apply(ctx: Context, config: unknown): void {
   // Before any registration: an incompatible host gets a refused row, not a half-wired one.
   assertHostContracts(ctx as unknown as NodeRuntimeContext)
+  // 资源（locale/icon/skills）不参与构建，构建后入口在 lib/node/，资源仍在包根的 node/。
+  const resourceDir = resourceDirFrom(import.meta.url, 'node')
   const runtime = createNodeRuntime({
     // DSH 的原生服务（tools/skills/subagents/llm/...）由各自的原生包声明合并到 Context；
     // 这里按本模块真正读取的能力收窄一次，避免在本包复刻整套 Context 类型。
     ctx: ctx as unknown as NodeRuntimeContext,
     config,
     defineTool,
-    // 资源（locale/icon/skills）不参与构建，构建后入口在 lib/node/，资源仍在包根的 node/。
-    resourceDir: resourceDirFrom(import.meta.url, 'node'),
+    resourceDir,
   })
   registerCoordinatorBoundary(
     ctx as unknown as CoordinatorContext,
@@ -85,6 +87,8 @@ export function apply(ctx: Context, config: unknown): void {
   ctx.plugin(SatelliteDelegatedApproval, { consumer: () => runtime.approvalConsumer() })
   // Register optional operations only after the node configuration has been validated.
   registerReuseQuery(ctx as unknown as ReuseToolContext)
-  // Same row: the script tool closes over this runtime's consumer directly.
-  ctx.effect(() => registerSkillScriptTool(ctx as unknown as SkillScriptContext, defineTool, runtime.approvalConsumer()))
+  // Same row: the script tool closes over this runtime's consumer directly. The built-in
+  // entry's only source anchor is this package's own skill directory, never a registry entry.
+  ctx.effect(() => registerSkillScriptTool(ctx as unknown as SkillScriptContext, defineTool, runtime.approvalConsumer(),
+    { skillDir: join(resourceDir, 'skills', BUILTIN_SKILL) }))
 }

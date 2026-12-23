@@ -1,5 +1,6 @@
 /** Project-owned skill script entrypoints. No service, process launcher, or permission override. */
 import { createHash } from 'node:crypto'
+import { posix } from 'node:path'
 import type { defineTool } from '@deepseek-ai/dsh-tools'
 import { detectHostPlatform } from '../../platform/index.ts'
 import { createCallGate } from '../../lib/delegated-approval.ts'
@@ -21,6 +22,18 @@ const PATH_ENTRY_OUTPUT_MAX_BYTES = 256 * 1024
 const MAX_PATH_ARRAY_VALUES = 16
 const MAX_PATH_ARGUMENT_VALUES = 64
 const MAX_PATH_ARGUMENT_TEXT = 64 * 1024
+// The one fixed built-in entry: this exact skill/script pair only. Its source is resolved from
+// the plugin package's own resource anchor (src/node/index.ts), never from a skill registry entry,
+// so a same-named project skill cannot replace it and no other bundled file becomes executable.
+export const BUILTIN_SKILL = 'figma-design-inspection'
+export const BUILTIN_SCRIPT = 'builtin:inspect-local-fig'
+const BUILTIN_PATH = 'scripts/parse-fig.mjs'
+const BUILTIN_TIMEOUT_MS = 60_000
+const BUILTIN_OUTPUT_MAX_BYTES = 256 * 1024
+const BUILTIN_PARAMETERS = ['fig', 'page', 'page-guid', 'detail', 'root', 'offset', 'limit']
+const FIG_GUID = /^\d{1,15}:\d{1,15}$/u
+/** Host-side anchor of the bundled skill directory, supplied by the plugin entry. */
+export interface BuiltinAnchor { skillDir: string }
 
 type RecordValue = Record<string, unknown>
 type Parameter = { name: string; type: 'string'; maxLength: number; choices?: string[] }
@@ -177,7 +190,9 @@ export function scriptArguments(script: ScriptDeclaration, value: unknown): stri
 /** A declared id (manifest lookup) or an existing skill-relative script path. */
 export function scriptReference(value: unknown): string {
   if (typeof value !== 'string' || value.length > 240 || /[\u0000-\u001f\u007f]/u.test(value)) fail('invalid script reference')
-  if (!NAME.test(value) && !SCRIPT_PATH.test(value)) fail('script must be a declared id or a skill-relative .mjs/.py path')
+  if (value !== BUILTIN_SCRIPT && !NAME.test(value) && !SCRIPT_PATH.test(value)) {
+    fail(`script must be a declared id, a skill-relative .mjs/.py path, or ${BUILTIN_SCRIPT}`)
+  }
   return value
 }
 interface PathArgumentBudget { values: number; bytes: number }
@@ -208,6 +223,59 @@ export function pathArguments(value: RecordValue): string[] {
   const budget: PathArgumentBudget = { values: 0, bytes: 0 }
   return Object.keys(value).sort().flatMap(key => pathArgument(key, value[key], budget))
 }
+/**
+ * Exact argv for the built-in local .fig reader: known scalar fields only, `--name=value` form so a
+ * value starting with dashes stays a value. Syntax only; the reader itself refuses symlinked paths
+ * when it opens the file inside the confined process. Nothing here reads the design file.
+ */
+export function builtinArguments(value: unknown): string[] {
+  const input = record(value)
+  keys(input, BUILTIN_PARAMETERS, ['fig'])
+  const fig = safeText(input.fig, 4096)
+  if (!fig.startsWith('/') || fig.endsWith('/') || posix.normalize(fig) !== fig || /[*?[\]]/u.test(fig)) {
+    fail('fig must be an exact, normalized absolute path without wildcards')
+  }
+  const argv = [`--fig=${fig}`]
+  if (Object.hasOwn(input, 'page') === Object.hasOwn(input, 'page-guid')) fail('give exactly one of page or page-guid')
+  if (Object.hasOwn(input, 'page')) {
+    const page = safeText(input.page, 4096)
+    if (!page) fail('page must not be empty')
+    argv.push(`--page=${page}`)
+  } else {
+    const guid = safeText(input['page-guid'], 40)
+    if (!FIG_GUID.test(guid)) fail('page-guid must look like 1:2')
+    argv.push(`--page-guid=${guid}`)
+  }
+  if (Object.hasOwn(input, 'detail')) {
+    if (input.detail !== 'all' && input.detail !== 'text') fail('detail must be all or text')
+    argv.push(`--detail=${input.detail}`)
+  }
+  if (Object.hasOwn(input, 'root')) {
+    const root = safeText(input.root, 40)
+    if (!FIG_GUID.test(root)) fail('root must look like 1:2')
+    argv.push(`--root=${root}`)
+  }
+  if (Object.hasOwn(input, 'offset')) argv.push(`--offset=${integer(input.offset, 0, 1_000_000_000)}`)
+  if (Object.hasOwn(input, 'limit')) argv.push(`--limit=${integer(input.limit, 1, 1000)}`)
+  return argv
+}
+/**
+ * Success evidence for the fixed built-in reader only: exit 0 is not enough. The whole stdout must be an untruncated,
+ * complete parse-fig success report (`buildReport` shape: ok/tool/schemaVersion/page/selection/nodes), so empty,
+ * cut or non-report output is never a success. Other entries keep their exit-code semantics.
+ */
+export function isFigReport(stdout: { text: string; truncated: boolean }): boolean {
+  if (stdout.truncated) return false
+  let report: unknown
+  try { report = JSON.parse(stdout.text) } catch { return false }
+  if (!report || typeof report !== 'object' || Array.isArray(report)) return false
+  const r = report as RecordValue
+  const object = (value: unknown) => !!value && typeof value === 'object' && !Array.isArray(value)
+  return r.ok === true && r.tool === 'parse-fig' && r.schemaVersion === 1
+    && object(r.page) && typeof (r.page as RecordValue).id === 'string'
+    && object(r.selection) && typeof (r.selection as RecordValue).hasMore === 'boolean'
+    && Array.isArray(r.nodes)
+}
 const sha256 = (bytes: Uint8Array | string): string => createHash('sha256').update(bytes).digest('hex')
 const decode = (bytes: Uint8Array): string => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
 function policyOf(services: SkillScriptServices, exec: Exec): Policy {
@@ -217,19 +285,33 @@ function policyOf(services: SkillScriptServices, exec: Exec): Policy {
     || !policy.workspaceRoot || policy.sessionId !== exec.agent.id) fail('invalid session sandbox policy')
   return { ...policy }
 }
-async function prepare(services: SkillScriptServices, exec: Exec, skillName: string, scriptRef: string, parametersInput: unknown) {
+async function prepare(services: SkillScriptServices, exec: Exec, skillName: string, scriptRef: string, parametersInput: unknown,
+  anchor?: BuiltinAnchor) {
   exec.signal.throwIfAborted()
   // ShellExecutor.sandboxMode is the native capability flag; bare bash-local is undefined.
   if (!['read-only', 'workspace-write', 'danger-full-access'].includes(services.shell?.sandboxMode ?? '')) fail('confining shell backend unavailable')
   if (!exec.agent) fail('caller agent unavailable')
-  const cwd = await services.workingDirectory.ensure(exec.agent, exec.signal)
-  if (!cwd) fail('working directory unavailable')
-  const skill = await services.skills.get(skillName, { scope: exec.agent, cwd, signal: exec.signal })
-  if (!skill || skill.name !== skillName || !skill.invocation.modelInvocable
-    || !['project-dsh', 'project-agents'].includes(skill.source)) fail('winning skill is not a model-invocable project skill')
-  if (skill.resourceBase?.kind !== 'directory' || !skill.resourceBase.path) fail('skill has no directory resource base')
+  const builtin = scriptRef === BUILTIN_SCRIPT
+  let identity: Record<string, string | null>
+  let hostRoot: string
+  if (builtin) {
+    // Never consults the skill registry: registered source/name/path are not trusted here.
+    if (skillName !== BUILTIN_SKILL) fail(`${BUILTIN_SCRIPT} belongs only to skill ${BUILTIN_SKILL}`)
+    if (!anchor?.skillDir) fail('built-in entry anchor unavailable')
+    hostRoot = anchor.skillDir
+    identity = { skill: BUILTIN_SKILL, provider: 'satellite-package', source: 'satellite-builtin', builtin: BUILTIN_SCRIPT, skillHash: null }
+  } else {
+    const cwd = await services.workingDirectory.ensure(exec.agent, exec.signal)
+    if (!cwd) fail('working directory unavailable')
+    const skill = await services.skills.get(skillName, { scope: exec.agent, cwd, signal: exec.signal })
+    if (!skill || skill.name !== skillName || !skill.invocation.modelInvocable
+      || !['project-dsh', 'project-agents'].includes(skill.source)) fail('winning skill is not a model-invocable project skill')
+    if (skill.resourceBase?.kind !== 'directory' || !skill.resourceBase.path) fail('skill has no directory resource base')
+    hostRoot = skill.resourceBase.path
+    identity = { skill: skill.name, provider: skill.provider, source: skill.source, skillHash: sha256(skill.content) }
+  }
   const fs = services.fs
-  const mapped = fs.processPathFromHostPath(skill.resourceBase.path)
+  const mapped = fs.processPathFromHostPath(hostRoot)
   if (!mapped) fail('skill source unavailable in execution world')
   const root = await fs.resolve(mapped, { signal: exec.signal })
   if ((await fs.stat(root, exec.signal))?.type !== 'directory') fail('skill root is not a directory')
@@ -250,7 +332,14 @@ async function prepare(services: SkillScriptServices, exec: Exec, skillName: str
   let script: ScriptEntry
   let argv: string[]
   let source: { path: string; hash: string; text?: string }
-  if (SCRIPT_PATH.test(scriptRef)) {
+  if (builtin) {
+    // Fixed known entry, executed as approved bytes on stdin (stdin-v1); no manifest is read.
+    const entry = await readText(BUILTIN_PATH, MAX_SCRIPT)
+    script = { id: 'inspect-local-fig', path: entry.path, runtime: 'node', execution: 'stdin-v1', parameters: [],
+      timeoutMs: BUILTIN_TIMEOUT_MS, outputMaxBytes: BUILTIN_OUTPUT_MAX_BYTES }
+    argv = builtinArguments(parameters)
+    source = { path: entry.path, hash: entry.hash, text: entry.text }
+  } else if (SCRIPT_PATH.test(scriptRef)) {
     // Existing script: run the approved file in place. No manifest and no stdin source.
     const entry = await readBytes(scriptRef, MAX_SCRIPT)
     script = { path: entry.path, runtime: scriptRef.endsWith('.py') ? 'python' : 'node',
@@ -297,14 +386,15 @@ async function prepare(services: SkillScriptServices, exec: Exec, skillName: str
   const effectiveSessionPolicy = policyOf(services, exec)
   // Scripts need no writes; neither caller arguments nor host approval widen this.
   const policy: Policy = { ...effectiveSessionPolicy, mode: 'read-only' }
-  const binding = JSON.stringify({ skill: skill.name, provider: skill.provider, source: skill.source,
+  const binding = JSON.stringify({ skill: identity.skill, provider: identity.provider, source: identity.source,
+    ...(builtin ? { builtin: identity.builtin } : {}),
     execution: script.execution, hostPlatform: platform.id, environmentExecutable, runtimeExecutable, targetEnvironment: platform.parserEnvironmentDescription, environment: platform.parserEnvironment, effectiveSessionPolicy,
-    skillHash: sha256(skill.content), root: rootPath, manifest: manifest?.path ?? null, manifestHash: manifest?.hash ?? null,
+    skillHash: identity.skillHash, root: rootPath, manifest: manifest?.path ?? null, manifestHash: manifest?.hash ?? null,
     script: source.path, scriptHash: source.hash, argv, command, sandboxPolicy: policy,
     timeoutMs: script.timeoutMs, outputMaxBytes: script.outputMaxBytes })
-  return { source, script, command, policy, effectiveSessionPolicy, binding, rootPath, platform }
+  return { source, script, command, policy, effectiveSessionPolicy, binding, rootPath, platform, builtin }
 }
-export async function runSkillScript(services: SkillScriptServices, request: unknown, exec: Exec, gate?: CallGate) {
+export async function runSkillScript(services: SkillScriptServices, request: unknown, exec: Exec, gate?: CallGate, anchor?: BuiltinAnchor) {
   const args = record(request)
   keys(args, ['skill', 'script', 'parameters'])
   const skill = name(args.skill)
@@ -325,19 +415,21 @@ export async function runSkillScript(services: SkillScriptServices, request: unk
   }
   // JSON cloning also fixes the argument values across the approval await.
   const parameters: unknown = JSON.parse(JSON.stringify(input))
-  const before = await prepare(services, exec, skill, script, parameters)
-  const mode = before.script.execution === 'path-v1'
-    ? 'existing skill script path-entry, executed in place from its approved canonical path; relative imports, __file__/import.meta.url, and argv keep their ordinary meaning'
-    : 'declared project parser, stdin-v1 source on stdin'
+  const before = await prepare(services, exec, skill, script, parameters, anchor)
+  const mode = before.builtin
+    ? `Satellite's bundled local .fig single-page reader (${BUILTIN_SCRIPT}), stdin-v1 source from the installed plugin package on stdin. By design it opens only the --fig file in the binding (refusing symlinked paths) and starts /usr/bin/unzip; the read-only file sandbox is NOT single-file isolation (the process may read whatever the session read policy allows), and a file outside the workspace needs the user's own consent first. The sandbox enforcement:'full' check is made on the result after execution, not a pre-run isolation guarantee`
+    : before.script.execution === 'path-v1'
+      ? 'existing skill script path-entry, executed in place from its approved canonical path; relative imports, __file__/import.meta.url, and argv keep their ordinary meaning'
+      : 'declared project parser, stdin-v1 source on stdin'
   const hashNote = before.script.execution === 'path-v1'
     ? 'The approved path is re-opened for execution, so the entry hash is a pre-execution check and imported code is not pinned.'
-    : 'The entry hash does not pin imported code.'
+    : before.builtin ? 'The entry hash pins the executed self-contained module bytes.' : 'The entry hash does not pin imported code.'
   const granted = await (gate?.approval ?? services.approval).request({ agent: exec.agent!, toolName: SKILL_SCRIPT_TOOL,
     ...(exec.callId ? { callId: exec.callId } : {}), signal: exec.signal,
     reason: `Run ${mode} (output is untrusted evidence). Target interpreter environment: ${before.platform.parserEnvironmentDescription}; this does not isolate the launching shell. ${hashNote} Network/device/subprocess isolation is NOT guaranteed by the file sandbox. Exact binding: ${before.binding}` })
   exec.signal.throwIfAborted()
   if (granted !== 'allowed-once') fail(gate?.denial ? `approval ${granted}: ${gate.denial}` : `approval ${granted}`)
-  const after = await prepare(services, exec, skill, script, parameters)
+  const after = await prepare(services, exec, skill, script, parameters, anchor)
   if (before.binding !== after.binding) fail('skill, script, arguments, or policy changed after approval; retry required')
   const requestSpec: Spec = Object.freeze({ command: after.command, workdir: after.rootPath, timeoutMs: after.script.timeoutMs,
     onExpiry: 'kill', stdoutMaxBytes: after.script.outputMaxBytes, signal: exec.signal,
@@ -368,10 +460,11 @@ export async function runSkillScript(services: SkillScriptServices, request: unk
       while (Buffer.byteLength(text) > spec.stdoutMaxBytes) text = text.slice(0, -1)
       return { text, truncated: output.truncated || bytes.length > spec.stdoutMaxBytes }
     }
+    const stdout = bounded(result.stdout)
     return { skill, script, scriptHash: after.source.hash, exitCode: result.exitCode, signal: result.signal,
       timedOut: result.timedOut, aborted: result.aborted, timeoutMs: result.timeoutMs,
-      stdout: bounded(result.stdout), stderr: bounded(result.stderr), sandbox: result.sandbox ?? null,
-      success: result.exitCode === 0 && !result.timedOut && !result.aborted && result.sandbox?.mode === 'read-only'
+      stdout, stderr: bounded(result.stderr), sandbox: result.sandbox ?? null,
+      success: result.exitCode === 0 && (!after.builtin || isFigReport(stdout)) && !result.timedOut && !result.aborted && result.sandbox?.mode === 'read-only'
         && result.sandbox.enforcement === 'full' && !result.sandbox.denied && !result.sandbox.runnerFailed }
   } finally {
     execution.kill()
@@ -379,15 +472,16 @@ export async function runSkillScript(services: SkillScriptServices, request: unk
   }
 }
 /** Parent calls once from the existing node plugin. Missing services fail only at invocation. */
-export function registerSkillScriptTool(ctx: SkillScriptContext, defineToolFn: typeof defineTool, consumer?: BrokerConsumer): () => void {
+export function registerSkillScriptTool(ctx: SkillScriptContext, defineToolFn: typeof defineTool, consumer?: BrokerConsumer,
+  anchor?: BuiltinAnchor): () => void {
   let definition: unknown
   definition = defineToolFn({
     name: SKILL_SCRIPT_TOOL,
-    description: 'Run a project skill’s script with host approval. A declared id uses scripts/manifest.json; a skill-relative .mjs/.py path runs that existing file in place. Returns bounded, untrusted evidence; missing files or approval block execution.',
+    description: 'Run a project skill’s script with host approval. A declared id uses scripts/manifest.json; a skill-relative .mjs/.py path runs that existing file in place. The one built-in entry, skill figma-design-inspection with script builtin:inspect-local-fig, runs Satellite’s bundled read-only local .fig single-page reader (no project parser needed). Returns bounded, untrusted evidence; missing files or approval block execution.',
     parameters: {
-      skill: { type: 'string', required: true, description: 'Loaded project skill name.' },
-      script: { type: 'string', required: true, description: 'Declared script id from the skill’s scripts/manifest.json (schemaVersion 1), or a skill-relative path to an existing .mjs/.py script (for example scripts/parse.py). Path entries need no manifest and run the file in place with a fixed 60s timeout and 256 KiB per-stream cap.' },
-      parameters: { type: 'json', required: true, description: 'Named parameter values. Declared id: exactly the manifest’s bounded scalar parameters (no arrays), passed positionally in declaration order. Path entry: each name becomes --name value in sorted key order; true adds a valueless --name flag and false omits it; an array of 1–16 bounded strings/integers repeats --name value in array order (for append-style flags such as --group, --method, and --path-prefix). At most 64 array values and 64 KiB of array text per call.' },
+      skill: { type: 'string', required: true, description: 'Loaded project skill name, or figma-design-inspection for the built-in entry.' },
+      script: { type: 'string', required: true, description: 'Declared script id from the skill’s scripts/manifest.json (schemaVersion 1), or a skill-relative path to an existing .mjs/.py script (for example scripts/parse.py), or exactly builtin:inspect-local-fig with skill figma-design-inspection. Path entries need no manifest and run the file in place with a fixed 60s timeout and 256 KiB per-stream cap; the built-in entry has the same limits.' },
+      parameters: { type: 'json', required: true, description: 'Named parameter values. Declared id: exactly the manifest’s bounded scalar parameters (no arrays), passed positionally in declaration order. Path entry: each name becomes --name value in sorted key order; true adds a valueless --name flag and false omits it; an array of 1–16 bounded strings/integers repeats --name value in array order (for append-style flags such as --group, --method, and --path-prefix). At most 64 array values and 64 KiB of array text per call. Built-in entry: fig (exact normalized absolute path) plus exactly one of page or page-guid ("1:2"), optional detail (all|text), root ("1:2"), offset (0–1000000000), limit (1–1000); no other fields.' },
     },
     output: { schema: { type: 'json' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
     async execute(args, exec) {
@@ -406,7 +500,7 @@ export function registerSkillScriptTool(ctx: SkillScriptContext, defineToolFn: t
       const gate = createCallGate({ consumer, exec: exec as unknown as BrokerExecution, tool: () => definition,
         toolName: SKILL_SCRIPT_TOOL, childApproval: () => services.approval as CallGate['approval'],
         services: ['fs', 'shell', 'subprocess', 'sandboxPolicy'] })
-      try { return await runSkillScript(gate.wrap(services), args, exec, gate) } finally { gate.release() }
+      try { return await runSkillScript(gate.wrap(services), args, exec, gate, anchor) } finally { gate.release() }
     },
   })
   const remove = ctx.tools.register(definition as ReturnType<typeof defineTool>)

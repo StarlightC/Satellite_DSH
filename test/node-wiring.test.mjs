@@ -484,6 +484,7 @@ test('装配：声明节点、注册工具，且只注册本包自带的技能',
     'satellite-acceptance',
     'satellite-implementation',
     'satellite-version-control',
+    'figma-design-inspection',
   ])
 })
 

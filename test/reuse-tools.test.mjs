@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
+import { existsSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { registerReuseQuery, registerReuseMaintenance } from '../lib/node/lib/reuse-tools.js'
 import { extractAndroidReuseSource, ANDROID_REUSE_SOURCE_REVISION } from '../lib/android/lib/reuse-source.js'
@@ -205,6 +207,42 @@ test('core real apply mounts node, read-only role service, generic query, script
     await Promise.all(fibers.map((fiber) => fiber.dispose()))
   }
   assert.equal(owner.get('satelliteRoles'), undefined)
+})
+
+test('core real apply anchors the built-in script entry at this package’s bundled skill directory', async () => {
+  const f = setup()
+  const owner = new Context()
+  const fibers = []
+  f.services.agents = { roots: () => [] }
+  f.services.systemPrompt = { section: () => () => {} }
+  hostContracts(f)
+  applyNode({
+    ...f.ctx,
+    plugin(plugin, options) { const fiber = owner.plugin(plugin, options); fibers.push(fiber); return fiber },
+    satelliteSlots: { defineNode: () => () => {}, register: () => () => {}, snapshot: () => [] },
+  }, {})
+  await Promise.all(fibers)
+  try {
+    const mapped = []
+    const services = {
+      skills: { get: async () => { throw new Error('registry must not be consulted') } },
+      workingDirectory: { ensure: async () => '/project' },
+      fs: { ...f.fs, processPathFromHostPath: (p) => { mapped.push(p); return undefined } },
+      sandboxPolicy: f.services.sandboxPolicy, approval: f.services.approval,
+      shell: { sandboxMode: 'read-only' }, subprocess: {},
+    }
+    const exec = { ...f.exec, agent: { ...f.exec.agent, ctx: { get: (name) => services[name] } } }
+    await assert.rejects(
+      f.tools.get('satellite_skill_script_run').execute(
+        { skill: 'figma-design-inspection', script: 'builtin:inspect-local-fig', parameters: { fig: '/a.fig', page: 'A' } }, exec),
+      /execution world/)
+    const expected = path.join(path.dirname(fileURLToPath(new URL('../package.json', import.meta.url))), 'node', 'skills', 'figma-design-inspection')
+    assert.deepEqual(mapped, [expected])
+    assert.ok(existsSync(path.join(expected, 'scripts', 'parse-fig.mjs')))
+    assert.equal(f.approvals.length, 0)
+  } finally {
+    await Promise.all(fibers.map((fiber) => fiber.dispose()))
+  }
 })
 
 test('Android real apply declares tools and registers maintenance (not the query tool)', () => {

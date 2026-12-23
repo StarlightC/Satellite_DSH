@@ -168,8 +168,8 @@ test('验收角色的工具过滤同样拒绝写操作，但保留读证据的�
   assert.notEqual(resolved.roles.acceptance.toolFilter, EXECUTOR_TOOL_FILTER)
 })
 
-test('本包自带的技能清单同时包含基础流程、变更审查、有界调查、方案设计、验收与实施', () => {
-  const expected = ['satellite-base-flow', 'satellite-validation', 'satellite-change-review', 'satellite-investigation', 'satellite-solution', 'satellite-acceptance', 'satellite-implementation', 'satellite-version-control']
+test('本包自带的技能清单同时包含基础流程、变更审查、有界调查、方案设计、验收、实施与 Figma 设计检查', () => {
+  const expected = ['satellite-base-flow', 'satellite-validation', 'satellite-change-review', 'satellite-investigation', 'satellite-solution', 'satellite-acceptance', 'satellite-implementation', 'satellite-version-control', 'figma-design-inspection']
   assert.deepEqual([...DEFAULT_CONFIG.skills], expected)
   assert.deepEqual([...normalizeConfig().skills], expected)
   assert.deepEqual(Object.keys(DEFAULT_CONFIG.nodes).sort(), ['context', 'implement', 'review', 'signoff', 'solution', 'validate', 'version-control'])

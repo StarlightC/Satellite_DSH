@@ -264,6 +264,7 @@ const BASE_CONFIG: NormalizedConfig = Object.freeze({
     'satellite-acceptance',
     'satellite-implementation',
     'satellite-version-control',
+    'figma-design-inspection',
   ]),
   // 顺序按流程的步骤序号：context（第一步）→ solution（第二步）→ implement（第三步）→ validate → review → signoff。
   nodes: Object.freeze({
