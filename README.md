@@ -296,7 +296,7 @@ Android CLI 与 Gradle 的用户目录定向到会话工作区内的 `.satellite
 
 - **复用查询**（`satellite_reuse_query`）：查找已有代码候选并报告来源与新鲜度；没有索引时回到普通搜索，不会自动建立索引。使用候选前仍需核对源码。
 - **复用维护**（`satellite_reuse_maintain`，需启用 Android 组件）：经批准为明确的文件集合初始化、更新或重建索引，不代表已扫描整个项目；不会覆盖用户自己的排除设置。
-- **项目技能脚本**（`satellite_skill_script_run`）：运行已加载项目技能声明的脚本 id，或按技能相对路径原位运行现有 `.mjs`/`.py` 脚本（无需 manifest 或改写脚本）；需批准，受只读文件沙箱、时间与输出限额约束；当前仅支持 Apple (macOS) 宿主执行环境，不能用于提交任意 shell 命令。
+- **项目技能脚本**（`satellite_skill_script_run`）：运行已加载项目技能声明的脚本 id，或按技能相对路径原位运行现有 `.mjs`/`.py` 脚本（无需 manifest 或改写脚本）；需批准，受只读文件沙箱、时间与输出限额约束；当前仅支持 Apple (macOS) 宿主执行环境，不能用于提交任意 shell 命令。唯一内置入口 `skill: figma-design-inspection` + `script: builtin:inspect-local-fig` 运行本包自带的本地 `.fig` 单页只读解析器（项目无需自备解析器）：源码只从已安装的 Satellite 包解析，同名项目技能不能替换，其他 bundled 技能仍不可执行；参数只接受严格绝对路径 `fig` 与 `page`/`page-guid` 二选一等固定字段；每次调用单独审批，只读沙箱不等于单文件隔离，结果里的 `enforcement: full` 是执行后校验而非运行前隔离保证；需要宿主的 `node`（zstd 需 22.15+）与 `unzip`。该入口只在装载了含它的新构建/包时可用；修改工作区源码不会更新已装插件。执行退出 0 还不够：stdout 必须是完整、未截断的 parse-fig 成功报告才算 `success`。
 
 ## 权限与限制
 

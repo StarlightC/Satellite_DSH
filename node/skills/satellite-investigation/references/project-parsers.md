@@ -95,8 +95,16 @@ script in this mode.
 
 Path entry is the compatibility route for existing scripts: it is executed by
 its approved canonical path, so `__file__`, `import.meta.url`, relative imports,
-and argv retain their ordinary meaning. No product parser is supplied by
-Satellite.
+and argv retain their ordinary meaning.
+
+Satellite supplies exactly one product parser of its own: the built-in entry
+`skill: "figma-design-inspection"`, `script: "builtin:inspect-local-fig"`, a
+read-only single-page reader for local `.fig` files. Its self-contained source is
+resolved from the installed Satellite package, never from a project skill, so a
+same-named project skill cannot replace it; it runs with the stdin-v1 ABI, the same
+approval, read-only sandbox, 60-second timeout and 256 KiB stream caps, and accepts
+only its own named fields (see that skill). Any other `builtin:` reference is
+refused, and bundled skills still have no declared ids or path entries.
 
 This version implements the Apple (macOS) execution adapter only; Linux and Windows
 are explicit unsupported placeholders. POSIX alone does not imply support. The
