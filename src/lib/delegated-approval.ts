@@ -34,9 +34,47 @@ export const DELEGATED_APPROVAL_SERVICE = 'satelliteDelegatedApproval'
 export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
 type Denied = Exclude<ApprovalOutcome, 'allowed-once'>
 
+/**
+ * Trusted per-call observation of one delegated approval decision, written only by
+ * the broker/runtime (never by child text). `asked()` marks that the host approval
+ * question is being sent now; `settle()` is terminal and first-wins: the host
+ * outcome when asked, `error` when the approval service threw, otherwise
+ * `not-asked` with the reason nothing reached the host.
+ */
+export interface ApprovalObservation {
+  asked(): void
+  settle(outcome: ApprovalOutcome | 'error' | 'not-asked', reason?: string): void
+}
+export type ApprovalObserver = (call: {
+  readonly tool: string
+  readonly childCallId?: string
+  /** The child call's raw host arguments (exact-match audit only; never shown or granted). */
+  readonly arguments?: unknown
+}) => ApprovalObservation
+
+const NO_OBSERVATION: ApprovalObservation = Object.freeze({ asked() {}, settle() {} })
+/** Observer failures never change an approval decision. */
+export function observeSafely(observer: ApprovalObserver | undefined, tool: string, childCallId?: string, args?: unknown): ApprovalObservation {
+  if (!observer) return NO_OBSERVATION
+  let observation: ApprovalObservation
+  try {
+    observation = observer({ tool, ...(childCallId !== undefined ? { childCallId } : {}), ...(args !== undefined ? { arguments: args } : {}) })
+  } catch {
+    return NO_OBSERVATION
+  }
+  return {
+    asked() { try { observation.asked() } catch { /* observation only */ } },
+    settle(outcome, reason) { try { observation.settle(outcome, reason) } catch { /* observation only */ } },
+  }
+}
+
 interface ScopeLike { get(name: string): unknown }
 export interface BrokerAgent { readonly id: string; readonly session?: unknown; readonly ctx?: ScopeLike }
-export interface BrokerExecution { readonly agent?: BrokerAgent; readonly callId?: string; readonly signal: AbortSignal }
+export interface BrokerExecution {
+  readonly agent?: BrokerAgent; readonly callId?: string; readonly signal: AbortSignal
+  /** Host-parsed arguments of this exact call (ToolExecution.arguments), when present. */
+  readonly arguments?: unknown
+}
 export interface ApprovalRequestLike {
   readonly agent: unknown; readonly toolName: string; readonly callId?: string; readonly reason: string; readonly signal: AbortSignal
 }
@@ -62,6 +100,8 @@ export interface DelegationSpec {
   readonly live: () => boolean
   /** Tool definition the exact child currently resolves for a name. */
   readonly toolOf: (name: string) => unknown
+  /** Optional trusted per-run record of each delegated approval decision (audit only). */
+  readonly observe?: ApprovalObserver
 }
 
 export interface Permit {
@@ -115,8 +155,13 @@ export const original = (value: unknown): unknown =>
 
 const MAX_REASON = 32 * 1024
 
-/** The parent's effective approval policy right now; undefined when unreadable. */
-function parentPolicy(approval: ApprovalApi | undefined, session: unknown): string | undefined {
+/**
+ * The parent's effective approval policy right now (dsh-user-approval: session
+ * override, else configured default); undefined when unreadable. The real service
+ * has only `ask` and `never`; `never` resolves `rejected` without any answerer.
+ */
+export function parentPolicy(service: unknown, session: unknown): string | undefined {
+  const approval = service as ApprovalApi | undefined
   if (!approval || typeof approval.overrideOf !== 'function') return undefined
   try {
     const value = approval.overrideOf(session) ?? approval.config?.policy
@@ -188,9 +233,15 @@ export function createDelegatedApprovalBroker(): DelegatedApprovalBroker {
         const member = agent ? members.get(agent) : undefined
         if (!agent || !member) return { kind: 'direct' }
         const { spec } = member
-        const deny = (outcome: Denied, why: string): BrokerDecision => ({ kind: 'denied', outcome, reason: why })
-        const problem = (): string | undefined => problemOf(exec, tool, toolName, member)
         const callId = exec.callId
+        const observation = observeSafely(spec.observe, toolName, typeof callId === 'string' && callId.length > 0 ? callId : undefined, exec.arguments)
+        let asked = false
+        // Before the host question: `not-asked`; after it, the host outcome already settled.
+        const deny = (outcome: Denied, why: string): BrokerDecision => {
+          if (!asked) observation.settle('not-asked', why)
+          return { kind: 'denied', outcome, reason: why }
+        }
+        const problem = (): string | undefined => problemOf(exec, tool, toolName, member)
         if (typeof callId !== 'string' || callId.length === 0) return deny('unavailable', 'child call id missing')
         // One parent question per child call: replay or a second plan for the same call is denied.
         if (member.calls.has(callId)) return deny('unavailable', 'this child call already used its one parent approval; retry as a new call')
@@ -211,20 +262,28 @@ export function createDelegatedApprovalBroker(): DelegatedApprovalBroker {
           if (Buffer.byteLength(text) > MAX_REASON) return deny('unavailable', 'approval plan too large to show exactly; split the request')
           let outcome: ApprovalOutcome
           try {
+            asked = true
+            observation.asked()
             outcome = await approval.request({
               agent: spec.parent, toolName, callId: spec.parentCallId, reason: text,
               signal: AbortSignal.any([exec.signal, spec.signal]),
             })
           } catch (error) {
-            return deny('unavailable', `parent approval failed: ${error instanceof Error ? error.message : String(error)}`)
+            const why = `parent approval failed: ${error instanceof Error ? error.message : String(error)}`
+            observation.settle('error', why)
+            return deny('unavailable', why)
           }
           if (outcome !== 'allowed-once') {
             const why = outcome === 'rejected' ? 'parent user rejected the request'
               : outcome === 'cancelled' ? 'parent approval cancelled'
                 : 'no parent approval answerer available'
+            // The record states only the service outcome: who answered, and whether any
+            // prompt was displayed, is not observable here.
+            observation.settle(outcome, outcome === 'unavailable' ? why : undefined)
             return deny(outcome === 'rejected' || outcome === 'cancelled' ? outcome : 'unavailable', why)
           }
           const after = problem()
+          observation.settle('allowed-once', after ? `${after} after approval; nothing ran` : undefined)
           if (after) return deny('unavailable', `${after} after approval; nothing ran`)
           let released = false
           return {

@@ -44,6 +44,10 @@ real host `allowed-once` approval for the exact plan. User reading time does not
 expire an admitted approval; relevant state and authorization must still match at
 spawn. Facts or earlier approval cannot grant permission. The runtime hands writes
 to the exact delegating parent's services; the child's approval remains `never`.
+The "Approval prompts are disabled" reminder concerns only the child: for an
+explicitly requested, scope-checked write, call `stage` or `commit` with a fresh
+snapshot and let that call ask the parent host, instead of asking in chat. Report a
+refusal only when the call returns it; not calling is not a rejection.
 Missing/denied approval, confinement or mapping is blocked, not permission to use
 bash, scripts, PTC, another tool, delegation or another execution entry.
 

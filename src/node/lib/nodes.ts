@@ -137,11 +137,40 @@ export interface BaseExecution {
   readonly model?: string
 }
 
+/**
+ * One delegated host-approval decision as observed by the trusted runtime/broker for
+ * a role child's own tool call. Machine data, never child text, never a grant.
+ */
+export interface ApprovalRouteEntry {
+  readonly role: string
+  readonly tool: string
+  readonly childCallId?: string
+  /** Whether the host approval question was actually sent. */
+  readonly asked: boolean
+  /** Host outcome when asked, `not-asked` otherwise; absent while still pending at the end. */
+  readonly outcome?: 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable' | 'error' | 'not-asked'
+  readonly note?: string
+}
+
+/** Base child's parent-request state for this run (machine data; the ticket stays in parentAction). */
+export interface HandbackState {
+  readonly status: 'unavailable' | 'not-requested' | 'rejected' | 'proposed'
+  readonly note?: string
+}
+
+/** Runtime record of the base run's approval route; reused unchanged by a resume. */
+export interface BaseApprovalRoute {
+  readonly mediated: readonly ApprovalRouteEntry[]
+  readonly omitted?: number
+  readonly handback?: HandbackState
+}
+
 export interface BaseOutcome {
   readonly status: 'completed' | 'failed'
   readonly result?: unknown
   readonly error?: string
   readonly execution?: BaseExecution
+  readonly approvalRoute?: BaseApprovalRoute
 }
 
 /**

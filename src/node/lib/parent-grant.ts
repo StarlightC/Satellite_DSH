@@ -111,6 +111,18 @@ export interface ParentRequestSpec {
   readonly execution?: object
   /** Private delegation-record liveness (exact child and parent live, active). */
   readonly live: () => boolean
+  /**
+   * Optional trusted record of this binding's request attempts (audit only): the
+   * runtime reports a staged or rejected request to the parent as machine data.
+   */
+  readonly onAttempt?: (attempt: { readonly status: 'proposed' | 'rejected'; readonly note?: string }) => void
+  /**
+   * Optional trusted check from this same base run's approval record: a reason when
+   * the host already answered `rejected`/`cancelled` for a delegated call of exactly
+   * this tool with exactly these canonical arguments. Checked at staging and again
+   * at publication; it blocks only that identical operation, never other calls.
+   */
+  readonly refused?: (tool: string, canonicalArguments: string) => string | undefined
 }
 
 /** Published audit value; plain data, never a credential. */
@@ -202,6 +214,7 @@ interface Proposal {
   /** Signal of the node call that staged it; aborting it voids the proposal for good. */
   readonly requestSignal: AbortSignal
   readonly execution?: object
+  readonly refused?: ParentRequestSpec['refused']
 }
 interface Grant {
   readonly ticket: string
@@ -436,6 +449,12 @@ export function createParentGrantBroker(options: ParentGrantOptions): ParentGran
     return modeDenial(entry.childMode, parentMode)
   }
 
+  /** Same-run host refusal of this exact operation; a failing check is not a refusal. */
+  function refusedReason(check: ParentRequestSpec['refused'], tool: string, canonicalArguments: string): string | undefined {
+    if (!check) return undefined
+    try { return check(tool, canonicalArguments) } catch { return undefined }
+  }
+
   /** Target schema pre-check with the host's own validator; any failure is closed. */
   function schemaViolations(definition: unknown, args: ParentArguments): string[] {
     const parameters = (definition as { parameters?: unknown } | undefined)?.parameters
@@ -494,13 +513,19 @@ export function createParentGrantBroker(options: ParentGrantOptions): ParentGran
       }],
     },
     async execute(args, exec) {
-      const rejected = (note: string) => ({ status: 'rejected' as const, note })
+      let attributed: ParentRequestSpec | undefined
+      const report = (status: 'proposed' | 'rejected', note?: string): void => {
+        try { attributed?.onAttempt?.({ status, ...(note !== undefined ? { note } : {}) }) } catch { /* audit only */ }
+      }
+      const rejected = (note: string) => { report('rejected', note); return { status: 'rejected' as const, note } }
       try {
         if (released) return rejected('节点行已卸载，父请求不可用')
         const agent = exec.agent as object | undefined
         const member = agent ? members.get(agent) : undefined
         if (!agent || !member || !member.active) return rejected('当前作用域没有有效的父请求绑定')
         if (agent !== member.spec.child) return rejected('父请求只属于绑定的 base child')
+        // Attempts are attributed only to the exact bound child's own record.
+        attributed = member.spec
         if (exec.parent !== undefined) return rejected('父请求只允许直接调用，不接受嵌套/派生作用域')
         if (!member.spec.live()) return rejected('委派已结束或失效')
         if (exec.signal.aborted || member.spec.signal.aborted) return rejected('调用已取消')
@@ -519,6 +544,8 @@ export function createParentGrantBroker(options: ParentGrantOptions): ParentGran
         }
         const violations = schemaViolations(definition, request.arguments)
         if (violations.length > 0) return rejected(`参数不符合 ${request.tool} 的 schema：${violations.slice(0, 5).join('；')}`)
+        const refused = refusedReason(spec.refused, request.tool, request.canonicalArguments)
+        if (refused) return rejected(refused)
         const now = clock()
         const proposal: Proposal = Object.freeze({
           callToken: member.spec.callToken,
@@ -541,8 +568,10 @@ export function createParentGrantBroker(options: ParentGrantOptions): ParentGran
           ...(request.reason !== undefined ? { reason: request.reason } : {}),
           requestSignal: member.spec.signal,
           ...(member.spec.execution !== undefined ? { execution: member.spec.execution } : {}),
+          ...(spec.refused !== undefined ? { refused: spec.refused } : {}),
         })
         proposals.set(proposal.callToken, proposal)
+        report('proposed')
         return {
           status: 'proposed' as const,
           tool: request.tool,
@@ -719,6 +748,9 @@ export function createParentGrantBroker(options: ParentGrantOptions): ParentGran
       }
       const sourceReason = sourceDenial(proposal)
       if (sourceReason) return audit('dropped', `${sourceReason}，未发布`)
+      // A host refusal recorded after staging (e.g. a concurrent child call) still wins.
+      const refused = refusedReason(proposal.refused, proposal.tool, proposal.canonicalArguments)
+      if (refused) return audit('dropped', `${refused}，未发布`)
       sequence += 1
       const next = `satellite-parent-request-${sequence}`
       const previous = grants.get(parent)

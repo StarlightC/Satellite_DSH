@@ -445,3 +445,76 @@ test('service identity: fresh Cordis proxies of the same original pass; a swappe
   // Unwrapping identity does not merge scopes: a sibling is still not a member.
   assert.equal((await f.call(LOCAL, sibling, { request: { action: 'status', repo: '.' } })).isError, true)
 })
+
+// Entry: the real node runtime starts a fresh version-control child (real prompt
+// builder, real ToolRuntime guards, parent-owned write handoff). The fixture parent
+// approval answers `rejected`; this is a simulated host, not the Desktop approval UI.
+test('real node runtime: fresh version-control child gets the approval route; first write asks the parent once and the result records not-asked vs rejected', async t => {
+  const f = await fixture(t), catalog = createNodeCatalog(), registry = createSlotRegistry(catalog), skills = new Set()
+  const listeners = { 'session/created': [], 'agent/created': [], 'subagent/start': [], 'subagent/end': [] }
+  f.ctx.provide('satelliteSlots', { defineNode: (...args) => catalog.defineNode(...args), register: ext => registry.register(ext), snapshot: () => registry.snapshot(), resolve: (...args) => registry.resolve(...args) })
+  f.ctx.provide('skills', { register: skill => { skills.add(skill.name); return () => {} }, snapshot: async () => ({ complete: true, skills: [...skills].map(name => ({ name })) }) })
+  f.ctx.provide('sessions', {})
+  let prompt
+  const childSeen = {}
+  Object.assign(f.ctx.get('subagents'), {
+    getProvider: () => ({ prepareContinuable() {}, capabilities: { agentOptions: true, agentPreset: false, depthLimit: true, outputSchema: true } }),
+    resolveMaxDepth: value => value,
+    async startActivation(spec) {
+      prompt = spec.prompt[0].text
+      const child = f.agent(spec.childId, spec.parent)
+      child.session.header = { ...child.session.header, origin: 'subagent', parentSession: spec.parent.id }
+      let published = false
+      child.session.append = (_, event) => { if (!published) throw new Error('append before session/created'); child.session.mode = event.mode }
+      for (const fn of listeners['session/created']) fn(child.session)
+      published = true
+      for (const fn of listeners['agent/created']) await fn({ agent: child })
+      for (const fn of listeners['subagent/start']) fn({ runId: 'run-vc', provider: 'spawn', parentSessionId: spec.parent.id, id: child.id, local: true })
+      return {
+        childId: child.id,
+        messageId: 'm-vc',
+        get result() {
+          return (async () => {
+            const snap = (await f.call(LOCAL, child, { request: { action: 'status', repo: '.' } })).value
+            // A forged snapshot is refused before any approval; the real one asks the parent once.
+            childSeen.forged = (await f.call(LOCAL, child, { request: { action: 'stage', repo: '.', paths: ['x'], expectedSnapshot: 'f'.repeat(64) } })).value
+            childSeen.real = (await f.call(LOCAL, child, { request: { action: 'stage', repo: '.', paths: ['x'], expectedSnapshot: snap.expectedSnapshot } })).value
+            return { stopReason: 'completed', output: [{ type: 'text', text: 'stage reported' }] }
+          })()
+        },
+        dispose: async () => {},
+      }
+    },
+  })
+  const adapter = { get: name => f.ctx.get(name), tools: f.ctx.tools, satelliteSlots: f.ctx.get('satelliteSlots'), effect: fn => f.ctx.effect(fn), on: (name, fn) => { if (name.startsWith('tools/')) return f.ctx.on(name, fn); listeners[name].push(fn); return () => {} } }
+  createNodeRuntime({ ctx: adapter, defineTool, config: { roles: { 'version-control': { agentOptions: DEFAULT_CONFIG.roles['version-control'].agentOptions } } }, resourceDir: resourceDirFrom(new URL('../lib/node/index.js', import.meta.url).href, 'node') })
+  const root = f.agent('root')
+  const result = await f.call('satellite_node', root, { node: 'version-control', task: 'Explicit user request: stage x' })
+  assert.equal(result.isError, false, JSON.stringify(result))
+  assert.match(prompt, /审批路线（运行时按本次实际能力生成）/)
+  assert.match(prompt, /satellite_version_control 的 stage\/commit/)
+  assert.match(prompt, /父请求交回（satellite_parent_request）本次不可用/)
+  assert.equal(childSeen.forged.status, 'blocked'); assert.equal(childSeen.real.status, 'blocked')
+  assert.match(childSeen.real.message, /approval rejected/)
+  assert.equal(f.calls.approval.length, 1, 'exactly one parent host question, no retry')
+  assert.ok(f.calls.approval[0].agent === root)
+  const [forged, real] = result.value.approvalRoute.mediated
+  assert.equal(result.value.approvalRoute.mediated.length, 2)
+  assert.deepEqual([forged.tool, forged.asked, forged.outcome], [LOCAL, false, 'not-asked'])
+  assert.match(forged.note, /expectedSnapshot/)
+  assert.deepEqual([real.tool, real.asked, real.outcome], [LOCAL, true, 'rejected'])
+  assert.equal(result.value.approvalRoute.handback.status, 'unavailable')
+  assert.equal(writeSpawns(f.calls.spawn).length, 0)
+
+  // Parent effective policy `never` (read the way dsh-user-approval reads it): the real
+  // service rejects before any answerer, so the record is not-asked, not a user rejection.
+  // The fixture service still answers `rejected`; the outcome the child sees is unchanged.
+  f.services.approval.overrideOf = () => 'never'
+  const never = await f.call('satellite_node', root, { node: 'version-control', task: 'Explicit user request: stage x' })
+  assert.equal(never.isError, false, JSON.stringify(never))
+  assert.match(childSeen.real.message, /approval rejected/)
+  const neverReal = never.value.approvalRoute.mediated[1]
+  assert.deepEqual([neverReal.tool, neverReal.asked, neverReal.outcome], [LOCAL, false, 'not-asked'])
+  assert.match(neverReal.note, /"never".*not a user rejection/)
+  assert.equal(writeSpawns(f.calls.spawn).length, 0)
+})

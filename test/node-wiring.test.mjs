@@ -2246,6 +2246,10 @@ test('只有非只读的基础 child 在首步工具快照里获得父请求能�
   assert.equal(seen['test.implement-before:implementation:active'], false, '扩展 role child 在回执后仍没有父请求工具')
   assert.equal(seen['satellite_node:implement'], true, 'base child 有父请求工具')
   assert.equal(seen['satellite_node:implement:active'], true, 'base child 在回执后仍有父请求工具')
+  // The extension prompt states its real route: no handback tool for extension roles.
+  const extensionPrompt = h.calls.activations.find((entry) => entry.label === 'test.implement-before:implementation').prompt[0].text
+  assert.match(extensionPrompt, /本角色不提供 satellite_parent_request/)
+  assert.match(extensionPrompt, /委派审批：你可见的 Satellite 专用审批工具/)
 
   // A read-only base role (context) never receives the tool, even with a trusted callId.
   const other = setup({ afterCreate: firstStepTools(seen, () => 'contextHasTool'), childRun: activeTools(seen, () => 'contextHasTool') })
@@ -2324,6 +2328,161 @@ test('父请求早绑定：只读收窄不绑定或在回执处移除，早绑�
   assert.deepEqual(failing.calls.disposed, [child.id])
 })
 
+/**
+ * Fresh base child through the real prompt builder and the real delegated-approval
+ * broker (`runtime.approvalConsumer()`, the same entry every mediated Satellite tool's
+ * call gate uses). Only the host approval answerer and the child's tool call are
+ * stand-ins; this is not a live Desktop approval UI.
+ */
+function mediatedWorld() {
+  const state = { answer: 'allowed-once', policy: 'ask', asks: [], mode: 'call', outcomes: [] }
+  const approval = {
+    overrideOf: () => state.policy,
+    request: async (input) => { state.asks.push(input); return state.answer },
+  }
+  const parent = (id) => {
+    const exec = fakeExec(id)
+    exec.agent.ctx = { get: (name) => (name === 'approval' ? approval : undefined), effect: () => () => {} }
+    return { ...exec, callId: `call-${id}` }
+  }
+  const h = setup({
+    childRun: async ({ child }) => {
+      if (state.mode === 'silent') return // the child only writes free text, never calls the tool
+      const definition = { name: 'satellite_reuse_maintain' }
+      child.tools.set(definition.name, definition)
+      const consumer = h.runtime.approvalConsumer()
+      try {
+        const decision = await consumer.request(
+          { agent: child, callId: `child-call-${child.id}`, signal: new AbortController().signal },
+          definition, definition.name, 'exact maintenance plan',
+        )
+        state.outcomes.push(decision.kind === 'granted' ? 'allowed-once' : decision.outcome)
+        if (decision.kind === 'granted') decision.permit.release()
+      } finally { consumer.dispose() }
+    },
+  })
+  return { h, state, parent }
+}
+
+test('新会话首次委派审批：真实提示给出路线，首次专用工具调用只问父宿主一次并记录；未调用/拒绝/never 如实区分', async () => {
+  const { h, state, parent } = mediatedWorld()
+  const first = parent('root-mediated-1')
+  const value = await h.hostCall({ node: 'implement', task: '实施' }, first)
+  assert.equal(value.kind, 'completed')
+  const prompt = h.calls.activations[0].prompt[0].text
+  assert.match(prompt, /审批路线（运行时按本次实际能力生成）/)
+  assert.match(prompt, /只表示你不能自己弹出审批/)
+  assert.match(prompt, /直接调用原工具一次；不要先在聊天里请求用户授权/)
+  assert.match(prompt, /用 satellite_parent_request 交回该工具的完整精确参数/)
+  assert.doesNotMatch(prompt, /本次不可用/)
+  // Exactly one host question, at the exact parent, tagged with the parent's node call.
+  assert.equal(state.asks.length, 1)
+  assert.equal(state.asks[0].agent, first.agent)
+  assert.equal(state.asks[0].callId, first.callId)
+  assert.deepEqual(state.outcomes, ['allowed-once'])
+  const childId = h.calls.activations[0].childId
+  assert.deepEqual(value.approvalRoute, {
+    mediated: [{ role: 'satellite_node:implement', tool: 'satellite_reuse_maintain', childCallId: `child-call-${childId}`, asked: true, outcome: 'allowed-once' }],
+    handback: { status: 'not-requested' },
+  })
+  assert.match(h.runtime.tool.options.output.render({}, value)[0].text, /审批路线（运行时记录，非子节点正文）：\n- satellite_node:implement satellite_reuse_maintain call=.*宿主 allowed-once/)
+
+  // Free text only: nothing reached the host, and the record says so (not a rejection).
+  state.mode = 'silent'
+  const silent = await h.hostCall({ node: 'implement', task: '实施' }, parent('root-mediated-2'))
+  assert.equal(state.asks.length, 1)
+  assert.deepEqual(silent.approvalRoute.mediated, [])
+  assert.match(h.runtime.tool.options.output.render({}, silent)[0].text, /本次没有任何子调用向宿主发起审批（未发起不是宿主拒绝）/)
+
+  // A real host rejection is recorded once and is not retried or turned into a ticket.
+  state.mode = 'call'; state.answer = 'rejected'
+  const rejected = await h.hostCall({ node: 'implement', task: '实施' }, parent('root-mediated-3'))
+  assert.equal(state.asks.length, 2)
+  assert.equal(rejected.approvalRoute.mediated[0].outcome, 'rejected')
+  assert.equal(rejected.approvalRoute.mediated[0].asked, true)
+  assert.equal(rejected.parentAction, undefined)
+  assert.match(h.runtime.tool.options.output.render({}, rejected)[0].text, /返回拒绝（rejected；运行时无法确认是否显示过审批界面.*）；不自动重试/)
+
+  // Parent policy `never`: the broker refuses before any question; recorded as not-asked.
+  state.policy = 'never'
+  const never = await h.hostCall({ node: 'implement', task: '实施' }, parent('root-mediated-4'))
+  assert.equal(state.asks.length, 2)
+  assert.equal(never.approvalRoute.mediated[0].asked, false)
+  assert.equal(never.approvalRoute.mediated[0].outcome, 'not-asked')
+  assert.match(never.approvalRoute.mediated[0].note, /never/)
+})
+
+test('委派审批记录按 satellite_node 调用隔离：并发两次调用各自只含自己的子调用', async () => {
+  const { h, state, parent } = mediatedWorld()
+  const [a, b] = await Promise.all([
+    h.hostCall({ node: 'implement', task: '实施' }, parent('root-concurrent-a')),
+    h.hostCall({ node: 'implement', task: '实施' }, parent('root-concurrent-b')),
+  ])
+  assert.equal(state.asks.length, 2)
+  const ids = h.calls.activations.map((entry) => `child-call-${entry.childId}`)
+  for (const value of [a, b]) {
+    assert.equal(value.approvalRoute.mediated.length, 1)
+    assert.ok(ids.includes(value.approvalRoute.mediated[0].childCallId))
+  }
+  assert.notEqual(a.approvalRoute.mediated[0].childCallId, b.approvalRoute.mediated[0].childCallId)
+})
+
+// Entry: the real delegated-approval broker (`runtime.approvalConsumer()`) and the real
+// parent-request broker inside ONE base run. Stand-ins: the host answerer and the
+// child's two tool calls. Regression: a host-refused delegated operation came back
+// as an identical ready ticket, so the parent would be asked a second time.
+test('同一运行内宿主已拒绝/取消的委派调用：工具与规范参数完全相同的交回在暂存/发布时都被拒，参数不同照常发布', async () => {
+  for (const variant of ['rejected-then-stage', 'cancelled-then-stage', 'stage-then-rejected', 'different-arguments']) {
+    const answer = variant.startsWith('cancelled') ? 'cancelled' : 'rejected'
+    const approval = { overrideOf: () => 'ask', request: async () => answer }
+    const seen = {}
+    const h = setup({
+      childRun: async ({ child }) => {
+        const ask = async () => {
+          const consumer = h.runtime.approvalConsumer()
+          try {
+            return await consumer.request(
+              { agent: child, callId: 'child-call-mediated', signal: new AbortController().signal, arguments: { action: 'list_plugins' } },
+              h.calls.pluginManager, 'plugin_manager', 'exact plan',
+            )
+          } finally { consumer.dispose() }
+        }
+        const stage = () => child.tools.get('satellite_parent_request').options.execute(
+          { tool: 'plugin_manager', arguments: { action: variant === 'different-arguments' ? 'list_bundles' : 'list_plugins' } },
+          { agent: child, callId: 'child-call-request', signal: new AbortController().signal },
+        )
+        if (variant === 'stage-then-rejected') { seen.staged = await stage(); seen.decision = await ask() }
+        else { seen.decision = await ask(); seen.staged = await stage() }
+      },
+    })
+    const exec = fakeExec(`root-refused-${variant}`)
+    exec.agent.ctx = { get: (name) => (name === 'approval' ? approval : undefined), effect: () => () => {} }
+    const value = await h.hostCall({ node: 'implement', task: '实施' }, { ...exec, callId: `call-${variant}` })
+    assert.equal(value.kind, 'completed', variant)
+    assert.equal(seen.decision.outcome, answer, variant)
+    const claim = (action) => h.runtime.parentGrants.claim({ name: 'plugin_manager', agent: exec.agent, arguments: { action } }).kind
+    if (variant === 'different-arguments') {
+      assert.equal(seen.staged.status, 'proposed')
+      assert.equal(value.parentAction.status, 'ready')
+      assert.deepEqual(value.approvalRoute.handback, { status: 'published' })
+      continue
+    }
+    if (variant === 'stage-then-rejected') {
+      assert.equal(seen.staged.status, 'proposed')
+      assert.equal(value.parentAction.status, 'dropped')
+      assert.match(value.parentAction.note, /同一操作.*不能经父请求交回重试/)
+      // A dropped audit is not a published ticket.
+      assert.equal(value.approvalRoute.handback.status, 'discarded')
+      assert.match(value.approvalRoute.handback.note, /parentAction=dropped/)
+    } else {
+      assert.equal(seen.staged.status, 'rejected', variant)
+      assert.match(seen.staged.note, /同一操作（plugin_manager.*child call child-call-mediated）.*不能经父请求交回重试/)
+      assert.equal(value.parentAction, undefined)
+      assert.equal(value.approvalRoute.handback.status, 'rejected')
+    }
+    assert.equal(claim('list_plugins'), 'none', `${variant}: no ticket for the refused operation`)
+  }
+})
 
 test('failed base 不发布父请求', async () => {
   const h = setup({
@@ -2393,6 +2552,9 @@ test('suspend 后原调用 signal 被取消，再用同 token 恢复：保守作
   assert.equal(resumed.kind, 'completed')
   assert.equal(resumed.parentAction?.status, 'dropped')
   assert.match(resumed.parentAction?.note ?? '', /原父调用已取消|暂存该请求的父调用已取消/)
+  // A dropped audit is shown as discarded, never as a published ticket.
+  assert.equal(resumed.approvalRoute.handback.status, 'discarded')
+  assert.match(resumed.approvalRoute.handback.note, /parentAction=dropped/)
   assert.equal(h.runtime.parentGrants.claim({
     name: 'plugin_manager', agent, arguments: { action: 'list_plugins' },
   }).kind, 'none')
@@ -2479,6 +2641,8 @@ test('真实管线：正常完成的 implement 结果交付后才开票，主 Ag
   assert.equal(result.isError, false)
   assert.equal(result.value.kind, 'completed')
   assert.equal(result.value.parentAction.status, 'ready')
+  // Machine record from the parent-request broker, not child text.
+  assert.deepEqual(result.value.approvalRoute.handback, { status: 'published' })
   assert.equal((await w.pm()).isError, false)
   assert.equal(w.pmBodies.length, 1)
   assert.equal((await w.pm()).isError, true, '一次性')
@@ -2487,6 +2651,35 @@ test('真实管线：正常完成的 implement 结果交付后才开票，主 Ag
   const context = await w.run('satellite_node', { node: 'context', task: '调查' })
   assert.equal(context.value.kind, 'completed')
   assert.equal(context.value.parentAction, undefined)
+  assert.equal(context.value.approvalRoute.handback.status, 'unavailable')
+  assert.match(context.value.approvalRoute.handback.note, /来源角色为只读/)
+})
+
+// Entry: the real pipeline + parent-request broker for a fresh base child. Free text
+// with no request and a rejected request are machine-distinguished from a published
+// ticket; neither leaves the parent anything to execute.
+test('真实管线：子只写正文未交回=not-requested，交回被拒=rejected，都不出票、父不能执行', async () => {
+  const silent = await realWorld({ childRun: async () => undefined })
+  const quiet = await silent.run('satellite_node', IMPLEMENT)
+  assert.equal(quiet.value.kind, 'completed')
+  assert.equal(quiet.value.parentAction, undefined)
+  assert.deepEqual(quiet.value.approvalRoute, { mediated: [], handback: { status: 'not-requested' } })
+  assert.equal((await silent.pm()).isError, true)
+  assert.equal(silent.pmBodies.length, 0)
+
+  const invalid = await realWorld({
+    childRun: async ({ child }) => { const tool = child.tools.get('satellite_parent_request'); return (tool.options ?? tool).execute(
+      { tool: 'plugin_manager', arguments: { wrong: true } },
+      { agent: child, callId: 'child-call-1', signal: new AbortController().signal },
+    ) },
+  })
+  const rejected = await invalid.run('satellite_node', IMPLEMENT)
+  assert.equal(rejected.value.kind, 'completed')
+  assert.equal(rejected.value.parentAction, undefined)
+  assert.equal(rejected.value.approvalRoute.handback.status, 'rejected')
+  assert.match(rejected.value.approvalRoute.handback.note, /schema/)
+  assert.equal((await invalid.pm()).isError, true)
+  assert.equal(invalid.pmBodies.length, 0)
 })
 
 test('真实管线：wrapper 换 signal，body 返回后 post-execute 期间原调用取消 => 最终失败且无票', async () => {

@@ -6,6 +6,8 @@ import { createLocalVersionControl, type LocalGitDependencies } from './version-
 import { deny, parseGitRequest } from './version-control-input.ts'
 import { inside } from './version-control-repository.ts'
 import { VERSION_CONTROL_TOOLS } from './config.ts'
+import { observeSafely, parentPolicy } from '../../lib/delegated-approval.ts'
+import type { ApprovalObservation, ApprovalObserver } from '../../lib/delegated-approval.ts'
 
 type Tool = ReturnType<typeof defineTool>
 interface Tools {
@@ -32,6 +34,8 @@ interface Member {
   parentCallId?: string
   /** Private delegation record check (exact child/parent live, record active, call not cancelled). */
   delegated: () => boolean
+  /** Trusted per-run record of each parent write approval (audit only, never a grant). */
+  observe?: ApprovalObserver
   active: boolean
   remove: () => void
   kernel?: ReturnType<typeof createLocalVersionControl>
@@ -131,6 +135,8 @@ export function createVersionControlBoundary(ctx: ScopeContext, defineToolFn: ty
       return [...result.content, { type: 'text', text: `effect-unknown: ${EFFECT_UNKNOWN}` }]
     },
     async execute(args, exec) {
+      // Write handoff only: the trusted record of whether the parent host was asked.
+      let observation: ApprovalObservation | undefined
       try {
         const member = exec.agent && members.get(exec.agent)
         if (!member || !member.active || disposed || !member.delegated()) deny('active version-control execution identity required')
@@ -208,22 +214,51 @@ export function createVersionControlBoundary(ctx: ScopeContext, defineToolFn: ty
         // Parent-owned write handoff. The parent identity is the trusted creation-bound
         // caller of this explicit satellite_node invocation; every service (approval,
         // sandbox, subprocess, cwd, policy, fs) comes from the PARENT's own scope.
+        observation = observeSafely(member.observe, NAME, typeof exec.callId === 'string' ? exec.callId : undefined)
+        const observed = observation
         const parent = member.parent, childKernel = member.kernel
         if (!member.delegated() || !sameLiveTree(ctx, agent, parent)) deny('parent/child delegation unavailable or mismatched')
-        const parentPrepared = await prepare(parent, scopeServices(parent, 'parent'), 'parent')
+        const parentServices = scopeServices(parent, 'parent')
+        const parentPrepared = await prepare(parent, parentServices, 'parent')
         if (parentPrepared.p.workspaceRoot !== p.workspaceRoot || parentPrepared.cwd !== cwd) deny('parent and child workspace differ')
+        const parentApproval = parentPrepared.adapters.approval
         const parentKernel = createLocalVersionControl({
           workspaceRoot: p.workspaceRoot, sessionId: parent.id, agent: parent,
           policy: parentPrepared.adapters.policy, sandbox: parentPrepared.adapters.sandbox,
-          subprocess: parentPrepared.adapters.subprocess, approval: parentPrepared.adapters.approval,
+          subprocess: parentPrepared.adapters.subprocess,
+          approval: {
+            async request(input) {
+              // Same synchronous pre-check the adapter runs first: a throw here asked nothing.
+              parentPrepared.adapters.policy()
+              // Read in the same tick as the service's own policy check: under the real
+              // service's `never` policy it resolves `rejected` before any answerer, so
+              // nothing was put to anyone (same meaning as the broker's not-asked).
+              if (parentPolicy(parentServices.approval, parent.session) === 'never') {
+                observed.settle('not-asked', 'parent session approval policy is "never": the host service rejects without prompting; not a user rejection')
+              }
+              observed.asked()
+              try {
+                const outcome = await parentApproval.request(input)
+                observed.settle(outcome)
+                return outcome
+              } catch (error) {
+                observed.settle('error', error instanceof Error ? error.message : String(error))
+                throw error
+              }
+            },
+          },
           verifyHostPaths: parentPrepared.adapters.verifyHostPaths,
           handoff: { owner: childKernel.owner, take: token => childKernel.take(token) },
         })
         const result = await parentKernel.execute({ ...request, repo }, exec.signal, member.parentCallId)
         if (result.status === 'succeeded' || result.status === 'effect-unknown') writes.add(exec)
+        // No-op when the host was asked (first settle wins).
+        observation.settle('not-asked', 'message' in result && typeof result.message === 'string' ? result.message : `status ${result.status}`)
         return { ...result }
       } catch (error) {
-        return { status: 'blocked', message: error instanceof Error ? error.message : String(error) }
+        const message = error instanceof Error ? error.message : String(error)
+        observation?.settle('not-asked', message)
+        return { status: 'blocked', message }
       }
     },
   })
@@ -238,7 +273,7 @@ export function createVersionControlBoundary(ctx: ScopeContext, defineToolFn: ty
   const removeTool = ctx.tools.register!(tool)
   return {
     capable,
-    bind(agent: VersionAgent, parent: VersionAgent, parentCallId: string | undefined, delegated: () => boolean): () => void {
+    bind(agent: VersionAgent, parent: VersionAgent, parentCallId: string | undefined, delegated: () => boolean, observe?: ApprovalObserver): () => void {
       if (!capable || disposed || !agent.ctx || typeof agent.ctx.get !== 'function' || typeof agent.ctx.effect !== 'function') deny('child scope guard service unavailable')
       const childTools = agent.ctx.get('tools') as Tools | undefined
       if (!childTools || typeof childTools.guard !== 'function' || typeof childTools.get !== 'function') deny('child scope guard service unavailable')
@@ -249,7 +284,10 @@ export function createVersionControlBoundary(ctx: ScopeContext, defineToolFn: ty
       // turn a read/skill/question name into an alternate execution entry afterwards.
       const definitions = new Map(VERSION_CONTROL_TOOLS.map(name => [name, ctx.tools.get!(name, agent)]))
       if (definitions.get(NAME) !== tool) deny('version-control tool shadowed at creation')
-      const member: Member = { agent, parent, ...(parentCallId !== undefined ? { parentCallId } : {}), delegated, active: true, remove: () => {} }
+      const member: Member = {
+        agent, parent, ...(parentCallId !== undefined ? { parentCallId } : {}), delegated,
+        ...(observe !== undefined ? { observe } : {}), active: true, remove: () => {},
+      }
       members.set(agent, member)
       try {
         member.remove = childTools.guard(exec => {
