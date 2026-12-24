@@ -44,6 +44,18 @@ is not privacy-safe: reading a file still reads its content.
 - **Keep the access the task really needs.** An exact external file the task names,
   and the toolchain or dependency resources a normal build requires, stay available.
   This is not a mechanical ban on normal builds.
+- **Loaded skill's own references.** A reference that a loaded Satellite skill
+  directly declares, that the current task needs, that is located through the
+  resource base the skill gave, and whose exact target is still inside the same
+  plugin package, is read with the ordinary read tool. Being outside the workspace is
+  not a reason to ask for verbal permission first. The real tool sandbox, approval,
+  and denial are unchanged, and a denial is reported as it happened, not bypassed.
+  This does not cover links taken from task input or tool results, ordinary external
+  paths, or targets that leave the package. It adds no permission, path probing, or
+  trusted mode. The ordinary-read guidance applies only to an execution node or
+  role that already has the read tool. A coordinator keeps following its existing
+  orchestration and closed tool set; this principle grants it no tool, including
+  read.
 
 These are model-behavior constraints on how a node works. They add no hard read
 isolation and do not replace the host file sandbox, host approval, or the user's
