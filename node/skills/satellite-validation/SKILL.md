@@ -22,6 +22,10 @@ change the implementation, test expectations, configuration, or dependencies.
   When `satellite_parent_request` is available, it can stage one exact call of an
   existing parent tool; it is not user consent or a permission grant, and the parent
   still checks the original tool's own conditions and host approval.
+  A visible Satellite tool with delegated approval (for example an Android build)
+  asks the parent host itself when called; the child's own `never` approval only
+  stops self-prompting. Call it directly when needed instead of asking in chat, and
+  report only its returned rejection or cancellation as a host refusal.
 
 ## Minimum sufficient verification budget
 

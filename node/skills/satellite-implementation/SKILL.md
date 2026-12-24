@@ -108,6 +108,14 @@ risk fields the original tool reserves for the user. Your role's tool restrictio
 still apply to the target. If the task needs more than one such call or a missing
 decision, stop and hand the decision back instead.
 
+Your own approval is `never`; the "Approval prompts are disabled" reminder means you
+cannot prompt by yourself, not that the parent refused. A visible Satellite tool with
+delegated approval asks the parent host when you call it, so call it directly when the
+task needs it and its own conditions hold; do not ask the user in chat first. Only that
+call's returned rejection or cancellation is a host refusal: quote it and do not retry.
+Not calling, `unavailable`, or an error is reported as such, never as a rejection. The
+task's approval-route block states which of these paths this run actually has.
+
 ## Reuse index maintenance
 
 After a successful implementation, if an index already exists and this unit changed

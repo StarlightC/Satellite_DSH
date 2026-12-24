@@ -53,6 +53,22 @@ approval for that tool still runs independently and may refuse. A `suspended`,
 `expired`, or `dropped` handback publishes nothing. Every other tool keeps the
 normal closed-set coordinator restriction.
 
+When the ticket is ready and the original tool's own conditions and the task scope
+are met, call it as given: that call raises the host approval, so do not first ask
+the user in chat for the same approval. A host rejection or cancellation is final for
+that ticket; do not retry it or route around it.
+
+Role children run with approval `never`, which only stops them prompting by
+themselves. Satellite tools with delegated approval (Android device/build tools,
+`satellite_reuse_maintain`, `satellite_skill_script_run`, and version-control
+stage/commit) send one host approval to this session when the child calls them, so
+a chat reply is neither needed nor a substitute. Read a node result's
+`approvalRoute`, the runtime's own record rather than child prose: no entry,
+`asked: false`, or `not-asked` means nothing reached the host and is not a host
+rejection; only `outcome` `rejected` or `cancelled` is, and it is not retried
+automatically. `handback` states whether the request tool was unavailable, unused,
+rejected, published (see `parentAction`), held for a resume, or discarded.
+
 The order is not fixed for every task. Read
 [the task intents and diagnostics reference](references/task-intents.md) when you
 need the node order for a specific intent (feature, bug-fix, refactor,
